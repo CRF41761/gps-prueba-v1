@@ -728,6 +728,57 @@
 
                         <button
                             type="button"
+                            id="accion-recalcular-todas"
+                            class="quick-action"
+                        >
+
+                            <span class="quick-action-icon">
+                                ⇉
+                            </span>
+
+                            <span>
+
+                                <strong>
+                                    Calcular todas las rutas
+                                </strong>
+
+                                <small>
+                                    Vehículos con paradas
+                                </small>
+
+                            </span>
+
+                        </button>
+
+
+                        <button
+                            type="button"
+                            id="accion-cancelar-recalculo"
+                            class="quick-action danger"
+                            hidden
+                        >
+
+                            <span class="quick-action-icon">
+                                ✕
+                            </span>
+
+                            <span>
+
+                                <strong>
+                                    Cancelar recálculo
+                                </strong>
+
+                                <small>
+                                    Detener el lote
+                                </small>
+
+                            </span>
+
+                        </button>
+
+
+                        <button
+                            type="button"
                             id="accion-exportar"
                             class="quick-action"
                         >
@@ -752,6 +803,15 @@
 
 
                     </div>
+
+
+                    <div
+                        id="estado-recalculo-global"
+                        class="estado-recalculo-global"
+                        role="status"
+                        aria-live="polite"
+                        hidden
+                    ></div>
 
                 </section>
 
@@ -975,6 +1035,135 @@
                         La planificación operativa se gestiona desde
                         el panel principal.
                     </div>
+
+                </div>
+
+            </section>
+
+        </section>
+
+
+
+        <!-- ====================================================
+             VISTA HISTORIAL
+        ===================================================== -->
+
+        <section
+            id="vista-historial"
+            class="app-view"
+            data-view="historial"
+        >
+
+            <section class="actions-panel historial-panel">
+
+                <div class="actions-heading">
+
+                    <div>
+
+                        <div class="eyebrow">
+                            HISTORIAL
+                        </div>
+
+                        <h2>
+                            Confirmaciones y desconfirmaciones
+                        </h2>
+
+                    </div>
+
+                    <div
+                        id="historial-resumen"
+                        class="actions-info"
+                    >
+                        --
+                    </div>
+
+                </div>
+
+
+                <form
+                    id="historial-filtros"
+                    class="historial-filtros"
+                    novalidate
+                >
+
+                    <label class="historial-campo">
+
+                        <span>
+                            Fecha
+                        </span>
+
+                        <input
+                            id="historial-fecha"
+                            class="historial-input"
+                            type="date"
+                        >
+
+                    </label>
+
+
+                    <label class="historial-campo">
+
+                        <span>
+                            Vehículo
+                        </span>
+
+                        <select
+                            id="historial-vehiculo"
+                            class="historial-select"
+                        >
+                            <option value="">
+                                Todos
+                            </option>
+                        </select>
+
+                    </label>
+
+
+                    <button
+                        type="button"
+                        id="historial-hoy"
+                        class="boton-secundario historial-boton-hoy"
+                    >
+                        Hoy
+                    </button>
+
+                </form>
+
+
+                <div
+                    id="historial-error"
+                    class="historial-mensaje historial-error"
+                    role="alert"
+                    hidden
+                ></div>
+
+
+                <div
+                    id="historial-cargando"
+                    class="historial-mensaje historial-cargando"
+                    hidden
+                >
+                    Cargando historial...
+                </div>
+
+
+                <div
+                    id="historial-resultados"
+                    class="historial-resultados"
+                    aria-live="polite"
+                ></div>
+
+
+                <div class="historial-pie">
+
+                    <button
+                        type="button"
+                        id="historial-cargar-mas"
+                        class="boton-secundario"
+                        hidden
+                    >
+                        Cargar más
+                    </button>
 
                 </div>
 
@@ -1258,6 +1447,153 @@
 
 
 <!-- ============================================================
+     PANEL · BUSCAR DIRECCIÓN
+
+     Panel independiente, hermano de #app: no vive dentro de
+     #planificacion-dia, así que sobrevive a las llamadas a
+     renderizarPlanificacion().
+============================================================= -->
+
+<div
+    id="buscador-direccion"
+    class="crf-buscador oculto"
+    role="dialog"
+    aria-labelledby="crf-buscador-titulo"
+    aria-hidden="true"
+>
+
+    <div
+        class="crf-buscador-fondo"
+        data-cerrar-buscador="true"
+    ></div>
+
+
+    <div class="crf-buscador-contenido">
+
+        <div class="crf-buscador-cabecera">
+
+            <div>
+
+                <div class="eyebrow">
+                    DIRECCIÓN
+                </div>
+
+                <h2 id="crf-buscador-titulo">
+                    Buscar dirección
+                </h2>
+
+            </div>
+
+
+            <button
+                type="button"
+                id="crf-buscador-cerrar"
+                class="crf-buscador-cerrar"
+                aria-label="Cerrar el buscador de direcciones"
+            >
+                ×
+            </button>
+
+        </div>
+
+
+        <!-- Campo de búsqueda -->
+
+        <div
+            id="crf-buscador-formulario"
+            class="crf-buscador-formulario"
+        >
+
+            <form
+                id="crf-buscador-formulario-busqueda"
+                class="crf-buscador-formulario-busqueda"
+                novalidate
+            >
+
+                <label
+                    class="sr-only"
+                    for="crf-buscador-campo"
+                >
+                    Dirección a buscar
+                </label>
+
+                <input
+                    id="crf-buscador-campo"
+                    class="crf-buscador-campo"
+                    type="search"
+                    name="direccion"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="Calle, número, municipio"
+                >
+
+                <button
+                    type="submit"
+                    id="crf-buscador-buscar"
+                    class="crf-buscador-buscar"
+                >
+                    Buscar
+                </button>
+
+            </form>
+
+        </div>
+
+
+        <!-- Resultados, mensajes y estado de carga -->
+
+        <div
+            id="crf-buscador-resultados"
+            class="crf-buscador-resultados"
+            role="status"
+            aria-live="polite"
+        >
+
+            <div
+                id="crf-buscador-cargando"
+                class="crf-buscador-cargando oculto"
+            >
+
+                <span
+                    class="crf-buscador-spinner"
+                    aria-hidden="true"
+                ></span>
+
+                <span>
+                    Buscando direcciones…
+                </span>
+
+            </div>
+
+
+            <p
+                id="crf-buscador-mensaje"
+                class="crf-buscador-mensaje oculto"
+            ></p>
+
+
+            <ul
+                id="crf-buscador-lista"
+                class="crf-buscador-lista oculto"
+            ></ul>
+
+
+            <p
+                id="crf-buscador-pista"
+                class="crf-buscador-pista"
+            >
+                Aquí se mostrarán las direcciones encontradas.
+            </p>
+
+        </div>
+
+    </div>
+
+</div>
+
+
+
+<!-- ============================================================
      LEAFLET
 ============================================================= -->
 
@@ -1265,6 +1601,149 @@
     src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
 ></script>
 
+
+
+<!-- ============================================================
+     SERVICIOS GEOGRÁFICOS
+============================================================= -->
+
+<script
+    defer
+    src="js/servicio-geografico.js"
+></script>
+
+<script
+    defer
+    src="js/servicio-photon.js"
+></script>
+
+
+<script>
+
+    /* ========================================================
+       LÍMITE PROVINCIAL · carga bajo demanda
+
+       El polígono (1,5 MB) no se descarga al iniciar la
+       aplicación: se solicita la primera vez que se llama a
+       ServicioLimiteProvincia.cargar().
+
+       - Una sola promesa compartida: las llamadas simultáneas
+         no duplican la descarga.
+       - Si la carga falla o el archivo no deja datos válidos,
+         la promesa se libera y un nuevo intento es posible.
+       - Solo se considera disponible cuando existe
+         LIMITE_PROVINCIA_VALENCIA con features.length > 0.
+    ======================================================== */
+
+    var ServicioLimiteProvincia = (function () {
+
+        var RUTA =
+            "datos/limite-provincia-valencia.js";
+
+        var promesa =
+            null;
+
+
+        function estaDisponible() {
+
+            var limite =
+                window.LIMITE_PROVINCIA_VALENCIA;
+
+            return Boolean(
+                limite &&
+                limite.features &&
+                limite.features.length > 0
+            );
+        }
+
+
+        function cargar() {
+
+            if (estaDisponible()) {
+
+                return Promise.resolve(
+                    window.LIMITE_PROVINCIA_VALENCIA
+                );
+            }
+
+
+            if (promesa) {
+
+                return promesa;
+            }
+
+
+            promesa =
+                new Promise(function (resolver, rechazar) {
+
+                    var script =
+                        document.createElement("script");
+
+                    script.src = RUTA;
+                    script.async = true;
+
+
+                    function liberar() {
+
+                        promesa = null;
+
+                        if (script.parentNode) {
+
+                            script.parentNode.removeChild(script);
+                        }
+                    }
+
+
+                    script.onload = function () {
+
+                        if (!estaDisponible()) {
+
+                            liberar();
+
+                            rechazar(
+                                new Error(
+                                    "El límite provincial no contiene datos válidos."
+                                )
+                            );
+
+                            return;
+                        }
+
+
+                        resolver(
+                            window.LIMITE_PROVINCIA_VALENCIA
+                        );
+                    };
+
+
+                    script.onerror = function () {
+
+                        liberar();
+
+                        rechazar(
+                            new Error(
+                                "No se ha podido cargar el límite provincial."
+                            )
+                        );
+                    };
+
+
+                    document.head.appendChild(script);
+                });
+
+
+            return promesa;
+        }
+
+
+        return {
+            ruta: RUTA,
+            cargar: cargar,
+            estaDisponible: estaDisponible
+        };
+    })();
+
+</script>
 
 
 <!-- ============================================================
@@ -1279,6 +1758,8 @@
 <script src="js/vehiculos.js"></script>
 <script src="js/avisos.js"></script>
 <script src="js/rutas.js"></script>
+<script src="js/historial.js"></script>
+<script src="js/buscador-direccion.js"></script>
 <script src="js/app.js"></script>
 
 
