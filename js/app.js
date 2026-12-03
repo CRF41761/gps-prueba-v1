@@ -54,6 +54,20 @@ async function iniciarAplicacion() {
 
 
         /* --------------------------------------------
+           HISTORIAL · B7.1
+        -------------------------------------------- */
+
+        if (
+            typeof inicializarHistorial ===
+            "function"
+        ) {
+
+            inicializarHistorial();
+
+        }
+
+
+        /* --------------------------------------------
            MAPA
         -------------------------------------------- */
 
@@ -1185,6 +1199,19 @@ function normalizarDatosAplicacion(
         PLANIFICACION:
             planificacion,
 
+        /*
+         * BLOQUE B2 · confirmaciones del día tal como las devuelve
+         * el backend (accion=todo). Se copian sin transformar: la
+         * asociación por fecha y vehículo se hace al rehidratar la
+         * planificación. Si no llegan, la lista queda vacía.
+         */
+        CONFIRMACIONES_PLANIFICACION:
+            Array.isArray(
+                datos.confirmaciones
+            )
+                ? datos.confirmaciones
+                : [],
+
         TABLETS:
             Array.isArray(
                 datos.tablets
@@ -1250,6 +1277,86 @@ function configurarNavegacion() {
 }
 
 
+/*
+ * B7.4 · navegación programática a una sección. Reutiliza la misma
+ * ruta que el clic del menú para no duplicar vistas ni dejar el
+ * elemento activo desincronizado.
+ */
+function navegarASeccion(seccion) {
+
+    var destino =
+        String(seccion || "").trim();
+
+
+    if (destino === "") {
+
+        return false;
+    }
+
+
+    var elementos =
+        document.querySelectorAll(
+            ".nav-item"
+        );
+
+    var encontrado =
+        null;
+
+
+    if (
+        elementos &&
+        typeof elementos.forEach === "function"
+    ) {
+
+        elementos.forEach(
+            function(item) {
+
+                if (
+                    item &&
+                    item.dataset &&
+                    item.dataset.section === destino
+                ) {
+
+                    encontrado = item;
+                }
+            }
+        );
+
+
+        elementos.forEach(
+            function(item) {
+
+                if (item && item.classList) {
+
+                    item.classList.remove(
+                        "active"
+                    );
+                }
+            }
+        );
+
+
+        if (encontrado && encontrado.classList) {
+
+            encontrado.classList.add(
+                "active"
+            );
+        }
+    }
+
+
+    manejarCambioSeccion(
+        destino
+    );
+
+
+    return true;
+}
+
+
+window.navegarASeccion = navegarASeccion;
+
+
 /* ============================================================
 CAMBIO DE SECCIÓN
 ============================================================ */
@@ -1279,7 +1386,7 @@ function manejarCambioSeccion(
             "Configuración de rutas y zonas.",
 
         historial:
-            "Historial de recogidas.",
+            "Historial de confirmaciones y desconfirmaciones.",
 
         estadisticas:
             "Estadísticas operativas.",
@@ -1323,6 +1430,12 @@ function mostrarVista(
         );
 
 
+    var vistaHistorial =
+        document.getElementById(
+            "vista-historial"
+        );
+
+
     var vistaPlaceholder =
         document.getElementById(
             "vista-placeholder"
@@ -1344,6 +1457,14 @@ function mostrarVista(
     if (vistaPlanificacion) {
 
         vistaPlanificacion.style.display =
+            "none";
+
+    }
+
+
+    if (vistaHistorial) {
+
+        vistaHistorial.style.display =
             "none";
 
     }
@@ -1424,6 +1545,38 @@ function mostrarVista(
 
 
     /* --------------------------------------------
+       HISTORIAL · B7.1
+    -------------------------------------------- */
+
+    if (
+        seccion ===
+        "historial"
+    ) {
+
+        if (vistaHistorial) {
+
+            vistaHistorial.style.display =
+                "";
+
+        }
+
+
+        if (
+            typeof mostrarVistaHistorial ===
+            "function"
+        ) {
+
+            mostrarVistaHistorial();
+
+        }
+
+
+        return;
+
+    }
+
+
+    /* --------------------------------------------
        RESTO DE SECCIONES
     -------------------------------------------- */
 
@@ -1491,7 +1644,7 @@ function configurarPlaceholder(
             "Aquí se configurarán las rutas habituales, zonas de trabajo y parámetros de planificación.",
 
         historial:
-            "Aquí se consultará el historial de avisos y recogidas realizadas.",
+            "Consulta de confirmaciones y desconfirmaciones de rutas.",
 
         estadisticas:
             "Aquí se mostrarán indicadores y estadísticas de funcionamiento del servicio.",
@@ -1932,6 +2085,1165 @@ function iniciarSimulacionGPS() {
 ACCIONES
 ============================================================ */
 
+/* ============================================================
+   RECÁLCULO REAL DE LA PLANIFICACIÓN SELECCIONADA
+   ------------------------------------------------------------
+   BLOQUE 23-B · El botón deja de ser una demostración y llama
+   al motor existente. No cambia el contrato de datos ni el
+   backend: solo orquesta la llamada y comunica el resultado.
+============================================================ */
+
+function obtenerMensajeErrorRecalculo(resultado) {
+
+    if (!resultado || typeof resultado !== "object") {
+        return "Error desconocido.";
+    }
+
+
+    if (
+        resultado.osrm &&
+        Array.isArray(resultado.osrm.tramos)
+    ) {
+
+        for (
+            var indice = 0;
+            indice < resultado.osrm.tramos.length;
+            indice += 1
+        ) {
+
+            var tramo =
+                resultado.osrm.tramos[indice];
+
+
+            if (
+                tramo &&
+                tramo.estado === "ERROR" &&
+                tramo.error
+            ) {
+
+                return String(tramo.error);
+
+            }
+
+        }
+
+    }
+
+
+    if (resultado.error) {
+        return String(resultado.error);
+    }
+
+
+    return "Error desconocido.";
+}
+
+
+function acortarMensajeRecalculo(texto) {
+
+    var mensaje =
+        String(texto || "").trim();
+
+
+    if (mensaje.length > 180) {
+
+        mensaje =
+            mensaje.slice(0, 177) + "…";
+
+    }
+
+
+    return mensaje;
+}
+
+
+var recalculoRutasEnCurso = null;
+
+
+async function recalcularPlanificacionSeleccionada() {
+
+    if (recalculoRutasEnCurso) {
+
+        mostrarNotificacionAviso(
+            "info",
+            "Ya hay un recálculo de rutas en curso."
+        );
+
+        return false;
+
+    }
+
+
+    var boton =
+        document.getElementById(
+            "accion-recalcular"
+        );
+
+
+    var plan =
+        typeof obtenerPlanSeleccionado === "function"
+            ? obtenerPlanSeleccionado()
+            : null;
+
+
+    if (!plan) {
+
+        mostrarNotificacionAviso(
+            "info",
+            "Selecciona un vehículo para recalcular la ruta."
+        );
+
+        return false;
+    }
+
+
+    var vehiculoId =
+        String(plan.vehiculoId || "");
+
+
+    var paradas =
+        Array.isArray(plan.paradas)
+            ? plan.paradas
+            : [];
+
+
+    if (!vehiculoId) {
+
+        mostrarNotificacionAviso(
+            "error",
+            "No se ha podido identificar el vehículo seleccionado."
+        );
+
+        return false;
+    }
+
+
+    if (!paradas.length) {
+
+        mostrarNotificacionAviso(
+            "info",
+            "Añade al menos una parada antes de recalcular la ruta."
+        );
+
+        return false;
+    }
+
+
+    if (
+        typeof recalcularYActualizarPlanificacionVehiculo !==
+        "function"
+    ) {
+
+        mostrarNotificacionAviso(
+            "error",
+            "El motor de rutas no está disponible."
+        );
+
+        return false;
+    }
+
+
+    var textoFuerte =
+        boton
+            ? boton.querySelector("strong")
+            : null;
+
+
+    var textoSecundario =
+        boton
+            ? boton.querySelector("small")
+            : null;
+
+
+    var textoFuerteOriginal =
+        textoFuerte
+            ? textoFuerte.textContent
+            : "";
+
+
+    var textoSecundarioOriginal =
+        textoSecundario
+            ? textoSecundario.textContent
+            : "";
+
+
+    var estabaDeshabilitado =
+        boton
+            ? boton.disabled === true
+            : false;
+
+
+    if (boton) {
+
+        boton.disabled = true;
+
+        boton.setAttribute(
+            "aria-busy",
+            "true"
+        );
+
+    }
+
+
+    if (textoFuerte) {
+
+        textoFuerte.textContent =
+            "Calculando…";
+
+    }
+
+
+    if (textoSecundario) {
+
+        textoSecundario.textContent =
+            "Consultando el motor de rutas";
+
+    }
+
+
+    mostrarNotificacionAviso(
+        "info",
+        "Calculando la ruta de " + vehiculoId + "…"
+    );
+
+
+    var botonLote =
+        document.getElementById(
+            "accion-recalcular-todas"
+        );
+
+
+    var loteEstabaDeshabilitado =
+        botonLote
+            ? botonLote.disabled === true
+            : false;
+
+
+    if (botonLote) {
+        botonLote.disabled = true;
+    }
+
+
+    recalculoRutasEnCurso = "individual";
+
+
+    try {
+
+        var resultado =
+            await recalcularYActualizarPlanificacionVehiculo(
+                vehiculoId
+            );
+
+
+        /*
+         * A-1.3b.1 · una cancelación es un resultado normal: no es
+         * un fallo de OSRM ni debe generar avisos de error. El
+         * finally libera botones, textos y el bloqueo de recálculo.
+         */
+        if (
+            resultado &&
+            (
+                resultado.estado === "CANCELADO" ||
+                resultado.cancelado === true
+            )
+        ) {
+
+            return false;
+        }
+
+
+        if (
+            resultado &&
+            resultado.estado === "DESCARTADO"
+        ) {
+
+            mostrarNotificacionAviso(
+                "incierto",
+                "Cálculo descartado: la planificación cambió durante el proceso."
+            );
+
+            return false;
+        }
+
+
+        var tiemposOk =
+            !!(
+                resultado &&
+                resultado.estado === "OK" &&
+                plan.calculosTemporales &&
+                plan.calculosTemporales.estado === "OK"
+            );
+
+
+        var geometriaOk =
+            !!(
+                plan.calculosRuta &&
+                plan.calculosRuta.estado === "OK" &&
+                plan.calculosRuta.geometriaEstado === "OK"
+            );
+
+
+        if (tiemposOk && geometriaOk) {
+
+            var totalParadas =
+                Array.isArray(plan.paradas)
+                    ? plan.paradas.length
+                    : paradas.length;
+
+
+            var regreso =
+                plan.calculosTemporales.horaRegresoEstimada
+                    ? " · regreso " +
+                      plan.calculosTemporales.horaRegresoEstimada
+                    : "";
+
+
+            mostrarNotificacionAviso(
+                "exito",
+                "Ruta calculada para " +
+                vehiculoId +
+                " · " +
+                totalParadas +
+                (totalParadas === 1
+                    ? " parada"
+                    : " paradas") +
+                regreso
+            );
+
+            return true;
+        }
+
+
+        if (tiemposOk) {
+
+            mostrarNotificacionAviso(
+                "incierto",
+                "Horarios calculados, pero el motor no devolvió trazado para el mapa."
+            );
+
+            return false;
+        }
+
+
+        var detalle =
+            acortarMensajeRecalculo(
+                obtenerMensajeErrorRecalculo(
+                    resultado
+                )
+            );
+
+
+        mostrarNotificacionAviso(
+            "error",
+            "No se pudo recalcular la ruta de " +
+            vehiculoId +
+            ": " +
+            detalle
+        );
+
+        return false;
+
+    } catch (error) {
+
+        /*
+         * A-1.3b.1 · si la cancelación llega como excepción
+         * (AbortError o error con codigo OSRM_CANCELADO), tampoco
+         * es un fallo.
+         */
+        if (
+            typeof esCancelacionOSRM === "function" &&
+            esCancelacionOSRM(error)
+        ) {
+
+            return false;
+        }
+
+
+        mostrarNotificacionAviso(
+            "error",
+            "No se pudo recalcular la ruta de " +
+            vehiculoId +
+            ": " +
+            acortarMensajeRecalculo(
+                error && error.message
+                    ? error.message
+                    : "error desconocido"
+            )
+        );
+
+        return false;
+
+    } finally {
+
+        if (boton) {
+
+            boton.disabled =
+                estabaDeshabilitado;
+
+            boton.removeAttribute(
+                "aria-busy"
+            );
+
+        }
+
+
+        if (textoFuerte) {
+
+            textoFuerte.textContent =
+                textoFuerteOriginal;
+
+        }
+
+
+        if (textoSecundario) {
+
+            textoSecundario.textContent =
+                textoSecundarioOriginal;
+
+        }
+
+
+        if (botonLote) {
+
+            botonLote.disabled =
+                loteEstabaDeshabilitado;
+
+        }
+
+
+        recalculoRutasEnCurso = null;
+
+    }
+}
+
+
+function obtenerIdsRecalculoTodos(lista) {
+
+    return (
+        Array.isArray(lista)
+            ? lista
+            : []
+    )
+        .map(
+            function(item) {
+
+                return (
+                    item &&
+                    item.vehiculoId
+                )
+                    ? String(item.vehiculoId)
+                    : "";
+
+            }
+        )
+        .filter(
+            function(id) {
+
+                return id !== "";
+
+            }
+        )
+        .join(", ");
+
+}
+
+
+function construirMensajeFinalRecalculoTodos(resultado) {
+
+    var texto =
+        "Recálculo terminado · " +
+        String(
+            resultado &&
+            resultado.resumen
+                ? resultado.resumen
+                : "sin resultado"
+        ) +
+        ".";
+
+
+    var idsFallidos =
+        obtenerIdsRecalculoTodos(
+            resultado &&
+            resultado.fallidos
+        );
+
+
+    var idsOmitidos =
+        obtenerIdsRecalculoTodos(
+            resultado &&
+            resultado.omitidos
+        );
+
+
+    if (idsFallidos) {
+
+        texto +=
+            " Fallidas: " +
+            idsFallidos +
+            ".";
+
+    }
+
+
+    var idsCancelados =
+        obtenerIdsRecalculoTodos(
+            resultado &&
+            resultado.cancelados
+        );
+
+
+    if (idsOmitidos) {
+
+        texto +=
+            " Omitidas: " +
+            idsOmitidos +
+            ".";
+
+    }
+
+
+    if (idsCancelados) {
+
+        texto +=
+            " Canceladas: " +
+            idsCancelados +
+            ".";
+
+    }
+
+
+    return acortarMensajeRecalculo(
+        texto
+    );
+
+}
+
+
+function actualizarEstadoRecalculoGlobal(texto) {
+
+    var estado =
+        document.getElementById(
+            "estado-recalculo-global"
+        );
+
+
+    if (!estado) {
+        return;
+    }
+
+
+    estado.textContent =
+        texto || "";
+
+    estado.hidden =
+        !texto;
+}
+
+
+function solicitarCancelacionLoteDesdeUI() {
+
+    var boton =
+        document.getElementById(
+            "accion-cancelar-recalculo"
+        );
+
+
+    if (!boton || boton.hidden || boton.disabled) {
+        return false;
+    }
+
+
+    if (recalculoRutasEnCurso !== "lote") {
+
+        boton.hidden = true;
+
+        return false;
+    }
+
+
+    var solicitada =
+        typeof solicitarCancelacionRecalculoTodos === "function"
+            ? solicitarCancelacionRecalculoTodos()
+            : false;
+
+
+    if (!solicitada) {
+
+        boton.hidden = true;
+
+        return false;
+    }
+
+
+    boton.disabled = true;
+
+
+    var textoFuerte =
+        boton.querySelector("strong");
+
+    var textoSecundario =
+        boton.querySelector("small");
+
+
+    if (textoFuerte) {
+
+        textoFuerte.textContent =
+            "Cancelando…";
+
+    }
+
+
+    if (textoSecundario) {
+
+        textoSecundario.textContent =
+            "Deteniendo el lote";
+
+    }
+
+
+    mostrarNotificacionAviso(
+        "info",
+        "Cancelación solicitada: el lote se detendrá al terminar el vehículo actual."
+    );
+
+
+    return true;
+}
+
+
+async function recalcularTodasLasRutas() {
+
+    if (recalculoRutasEnCurso) {
+
+        mostrarNotificacionAviso(
+            "info",
+            "Ya hay un recálculo de rutas en curso."
+        );
+
+        return false;
+
+    }
+
+
+    if (
+        typeof recalcularPlanificacionTodosLosVehiculos !==
+        "function"
+    ) {
+
+        mostrarNotificacionAviso(
+            "error",
+            "El motor de rutas no está disponible para calcular todas las rutas."
+        );
+
+        return false;
+
+    }
+
+
+    var boton =
+        document.getElementById(
+            "accion-recalcular-todas"
+        );
+
+
+    var botonIndividual =
+        document.getElementById(
+            "accion-recalcular"
+        );
+
+
+    var botonCancelar =
+        document.getElementById(
+            "accion-cancelar-recalculo"
+        );
+
+
+    var textoFuerte =
+        boton
+            ? boton.querySelector("strong")
+            : null;
+
+
+    var textoSecundario =
+        boton
+            ? boton.querySelector("small")
+            : null;
+
+
+    var textoFuerteOriginal =
+        textoFuerte
+            ? textoFuerte.textContent
+            : "";
+
+
+    var textoSecundarioOriginal =
+        textoSecundario
+            ? textoSecundario.textContent
+            : "";
+
+
+    var botonEstabaDeshabilitado =
+        boton
+            ? boton.disabled === true
+            : false;
+
+
+    var individualEstabaDeshabilitado =
+        botonIndividual
+            ? botonIndividual.disabled === true
+            : false;
+
+
+    recalculoRutasEnCurso = "lote";
+
+
+    if (boton) {
+
+        boton.disabled = true;
+
+        boton.setAttribute(
+            "aria-busy",
+            "true"
+        );
+
+    }
+
+
+    if (botonIndividual) {
+
+        botonIndividual.disabled = true;
+
+    }
+
+
+    if (textoFuerte) {
+
+        textoFuerte.textContent =
+            "Calculando…";
+
+    }
+
+
+    if (textoSecundario) {
+
+        textoSecundario.textContent =
+            "Todas las rutas";
+
+    }
+
+
+    if (botonCancelar) {
+
+        botonCancelar.hidden = false;
+        botonCancelar.disabled = false;
+
+
+        var fuerteCancelar =
+            botonCancelar.querySelector("strong");
+
+        var secundarioCancelar =
+            botonCancelar.querySelector("small");
+
+
+        if (fuerteCancelar) {
+
+            fuerteCancelar.textContent =
+                "Cancelar recálculo";
+
+        }
+
+
+        if (secundarioCancelar) {
+
+            secundarioCancelar.textContent =
+                "Detener el lote";
+
+        }
+    }
+
+
+    actualizarEstadoRecalculoGlobal(
+        "Calculando todas las rutas…"
+    );
+
+
+    try {
+
+        mostrarNotificacionAviso(
+            "info",
+            "Calculando todas las rutas…"
+        );
+
+
+        var resultado =
+            await recalcularPlanificacionTodosLosVehiculos({
+                alProgreso: function(evento) {
+
+                    if (!evento) {
+                        return;
+                    }
+
+
+                    var indiceTexto =
+                        evento.indice && evento.total
+                            ? " (" +
+                                evento.indice +
+                                " de " +
+                                evento.total +
+                                ")"
+                            : "";
+
+
+                    if (evento.fase === "INICIO") {
+
+                        actualizarEstadoRecalculoGlobal(
+                            "Calculando " +
+                            evento.vehiculoId +
+                            indiceTexto +
+                            "…"
+                        );
+
+
+                        mostrarNotificacionAviso(
+                            "info",
+                            "Calculando " +
+                            evento.vehiculoId +
+                            indiceTexto +
+                            "…"
+                        );
+
+                        return;
+
+                    }
+
+
+                    if (evento.fase === "CALCULADO") {
+
+                        var totalParadas =
+                            evento.calculado &&
+                            evento.calculado.paradas
+                                ? Number(
+                                    evento.calculado.paradas
+                                )
+                                : 0;
+
+
+                        actualizarEstadoRecalculoGlobal(
+                            evento.vehiculoId +
+                            " completado" +
+                            indiceTexto +
+                            "."
+                        );
+
+
+                        mostrarNotificacionAviso(
+                            "exito",
+                            "Ruta calculada para " +
+                            evento.vehiculoId +
+                            " · " +
+                            totalParadas +
+                            (
+                                totalParadas === 1
+                                    ? " parada."
+                                    : " paradas."
+                            )
+                        );
+
+                        return;
+
+                    }
+
+
+                    if (evento.fase === "FALLIDO") {
+
+                        actualizarEstadoRecalculoGlobal(
+                            evento.vehiculoId +
+                            " con error" +
+                            indiceTexto +
+                            "."
+                        );
+
+
+                        mostrarNotificacionAviso(
+                            "error",
+                            "No se pudo calcular la ruta de " +
+                            evento.vehiculoId +
+                            ": " +
+                            acortarMensajeRecalculo(
+                                evento.fallido &&
+                                evento.fallido.error
+                                    ? evento.fallido.error
+                                    : "error desconocido"
+                            )
+                        );
+
+                        return;
+
+                    }
+
+
+                    if (evento.fase === "OMITIDO") {
+
+                        var motivoOmitido =
+                            evento.omitido &&
+                            evento.omitido.motivo
+                                ? String(
+                                    evento.omitido.motivo
+                                ).toUpperCase()
+                                : "";
+
+
+                        actualizarEstadoRecalculoGlobal(
+                            evento.vehiculoId +
+                            " omitido" +
+                            indiceTexto +
+                            "."
+                        );
+
+
+                        if (motivoOmitido === "CANCELADO") {
+
+                            mostrarNotificacionAviso(
+                                "info",
+                                evento.vehiculoId +
+                                " omitido: cálculo cancelado."
+                            );
+
+                        } else if (motivoOmitido === "DESCARTADO") {
+
+                            mostrarNotificacionAviso(
+                                "info",
+                                evento.vehiculoId +
+                                " omitido: la planificación cambió durante el cálculo."
+                            );
+
+                        } else {
+
+                            mostrarNotificacionAviso(
+                                "info",
+                                evento.vehiculoId +
+                                " omitido: sin paradas."
+                            );
+                        }
+
+                        return;
+
+                    }
+
+
+                    if (evento.fase === "CANCELADO") {
+
+                        actualizarEstadoRecalculoGlobal(
+                            evento.vehiculoId +
+                            " cancelado" +
+                            indiceTexto +
+                            "."
+                        );
+
+
+                        mostrarNotificacionAviso(
+                            "info",
+                            evento.vehiculoId +
+                            " cancelado."
+                        );
+
+                        return;
+
+                    }
+
+
+                    if (evento.fase === "CANCELADO_LOTE") {
+
+                        actualizarEstadoRecalculoGlobal(
+                            "Cancelación solicitada: " +
+                            evento.cancelados +
+                            " de " +
+                            evento.total +
+                            " vehículo(s) cancelado(s)."
+                        );
+
+
+                        mostrarNotificacionAviso(
+                            "info",
+                            "Cancelación solicitada: no se iniciarán los vehículos pendientes."
+                        );
+
+                        return;
+
+                    }
+
+
+                    if (evento.fase === "FIN") {
+
+                        actualizarEstadoRecalculoGlobal(
+                            "Recálculo terminado · " +
+                            (
+                                evento.resumen
+                                    ? evento.resumen
+                                    : "sin resultado"
+                            ) +
+                            "."
+                        );
+                    }
+
+                }
+            });
+
+
+        if (!resultado) {
+
+            mostrarNotificacionAviso(
+                "error",
+                "No se pudo obtener el resultado del recálculo conjunto."
+            );
+
+            return false;
+
+        }
+
+
+        if (resultado.estado === "EN_CURSO") {
+
+            mostrarNotificacionAviso(
+                "info",
+                "El recálculo conjunto ya estaba en curso."
+            );
+
+            return false;
+
+        }
+
+
+        var tipo =
+            "info";
+
+
+        if (resultado.estado === "OK") {
+
+            tipo = "exito";
+
+        } else if (resultado.estado === "PARCIAL") {
+
+            tipo = "incierto";
+
+        } else if (resultado.estado === "ERROR") {
+
+            tipo = "error";
+
+        } else if (
+            resultado.estado === "CANCELADO" ||
+            resultado.estado === "CANCELADO_PARCIAL"
+        ) {
+
+            tipo = "info";
+
+        }
+
+
+        mostrarNotificacionAviso(
+            tipo,
+            construirMensajeFinalRecalculoTodos(
+                resultado
+            )
+        );
+
+
+        return resultado.estado === "OK";
+
+    } catch (error) {
+
+        actualizarEstadoRecalculoGlobal(
+            "Recálculo interrumpido."
+        );
+
+
+        mostrarNotificacionAviso(
+            "error",
+            "No se pudo completar el recálculo conjunto: " +
+            acortarMensajeRecalculo(
+                error &&
+                error.message
+                    ? error.message
+                    : "error desconocido"
+            )
+        );
+
+        return false;
+
+    } finally {
+
+        if (boton) {
+
+            boton.disabled =
+                botonEstabaDeshabilitado;
+
+            boton.removeAttribute(
+                "aria-busy"
+            );
+
+        }
+
+
+        if (botonIndividual) {
+
+            botonIndividual.disabled =
+                individualEstabaDeshabilitado;
+
+        }
+
+
+        if (textoFuerte) {
+
+            textoFuerte.textContent =
+                textoFuerteOriginal;
+
+        }
+
+
+        if (textoSecundario) {
+
+            textoSecundario.textContent =
+                textoSecundarioOriginal;
+
+        }
+
+
+        if (botonCancelar) {
+
+            botonCancelar.hidden = true;
+            botonCancelar.disabled = false;
+
+
+            var fuerteCancelarFinal =
+                botonCancelar.querySelector("strong");
+
+            var secundarioCancelarFinal =
+                botonCancelar.querySelector("small");
+
+
+            if (fuerteCancelarFinal) {
+
+                fuerteCancelarFinal.textContent =
+                    "Cancelar recálculo";
+
+            }
+
+
+            if (secundarioCancelarFinal) {
+
+                secundarioCancelarFinal.textContent =
+                    "Detener el lote";
+
+            }
+        }
+
+
+        recalculoRutasEnCurso = null;
+
+    }
+}
+
+
 function configurarBotonesAcciones() {
 
     var confirmar =
@@ -1946,10 +3258,25 @@ function configurarBotonesAcciones() {
             "click",
             function() {
 
-                alert(
-                    "La confirmación de rutas se implementará cuando conectemos la planificación real."
-                );
+                /*
+                 * BLOQUE B5 · confirmación real de rutas, ruta a
+                 * ruta y por fecha + vehículo.
+                 */
+                if (
+                    typeof window.abrirConfirmacionRutas ===
+                    "function"
+                ) {
 
+                    window.abrirConfirmacionRutas();
+
+                    return;
+                }
+
+
+                alert(
+                    "No se ha podido abrir la confirmación de rutas: " +
+                    "la planificación no está cargada."
+                );
             }
         );
 
@@ -1991,19 +3318,47 @@ function configurarBotonesAcciones() {
             "click",
             function() {
 
-                if (
-                    typeof dibujarRutas ===
-                    "function"
-                ) {
+                recalcularPlanificacionSeleccionada();
 
-                    dibujarRutas();
+            }
+        );
 
-                }
+    }
 
 
-                actualizarEstadoMapa(
-                    "Planificación recalculada · modo demostración"
-                );
+    var recalcularTodas =
+        document.getElementById(
+            "accion-recalcular-todas"
+        );
+
+
+    if (recalcularTodas) {
+
+        recalcularTodas.addEventListener(
+            "click",
+            function() {
+
+                recalcularTodasLasRutas();
+
+            }
+        );
+
+    }
+
+
+    var cancelarRecalculo =
+        document.getElementById(
+            "accion-cancelar-recalculo"
+        );
+
+
+    if (cancelarRecalculo) {
+
+        cancelarRecalculo.addEventListener(
+            "click",
+            function() {
+
+                solicitarCancelacionLoteDesdeUI();
 
             }
         );
@@ -2055,6 +3410,155 @@ function configurarBotonesAcciones() {
         );
 
     }
+
+
+    var modificar =
+        document.getElementById(
+            "accion-modificar"
+        );
+
+
+    /*
+     * La marca vive en el propio botón: si la función se inicializa
+     * más de una vez, el listener no se duplica.
+     */
+
+    if (
+        modificar &&
+        !modificar.hasAttribute(
+            "data-accion-modificar-conectada"
+        )
+    ) {
+
+        modificar.setAttribute(
+            "data-accion-modificar-conectada",
+            "1"
+        );
+
+
+        modificar.addEventListener(
+            "click",
+            function() {
+
+                abrirPlanificacionDelDia();
+
+            }
+        );
+
+    }
+
+}
+
+
+/* ============================================================
+   BOTÓN «MODIFICAR RUTAS» · GESTIÓN RÁPIDA
+============================================================ */
+
+/*
+ * Lleva al panel real de planificación del día, que es donde se
+ * edita la ruta: añadir, reordenar y quitar paradas.
+ *
+ * No cambia de vista: #vista-planificacion sigue siendo un
+ * contenedor informativo, no el lugar donde se modifica la ruta.
+ */
+
+function abrirPlanificacionDelDia() {
+
+    var panel =
+        document.querySelector(
+            ".panel-planificacion-dia"
+        );
+
+
+    if (
+        !panel ||
+        panel.offsetParent === null
+    ) {
+
+        mostrarNotificacionAviso(
+            "info",
+            "La planificación del día no está disponible en este " +
+            "momento. Vuelve a la pantalla principal para modificarla."
+        );
+
+
+        return false;
+
+    }
+
+
+    if (
+        typeof panel.scrollIntoView ===
+        "function"
+    ) {
+
+        panel.scrollIntoView({
+            behavior: "smooth",
+            block: "start"
+        });
+
+    }
+
+
+    /*
+     * #selector-vehiculos-planificacion está vacío en el HTML: el
+     * selector real lo genera rutas.js dentro de #planificacion-dia
+     * (.boton-selector-vehiculo-plan). Se usa ese contenedor solo si
+     * fuese realmente enfocable; si no, se enfoca el vehículo activo.
+     */
+
+    var destino =
+        document.getElementById(
+            "selector-vehiculos-planificacion"
+        );
+
+
+    var contenedorEnfocable =
+        destino &&
+        typeof destino.focus ===
+        "function" &&
+        (
+            destino.hasAttribute(
+                "tabindex"
+            ) ||
+            /^(A|BUTTON|INPUT|SELECT|TEXTAREA)$/.test(
+                destino.tagName
+            )
+        );
+
+
+    if (!contenedorEnfocable) {
+
+        destino =
+            panel.querySelector(
+                ".boton-selector-vehiculo-plan.active"
+            ) ||
+            panel.querySelector(
+                ".boton-selector-vehiculo-plan"
+            );
+
+    }
+
+
+    /*
+     * Solo se enfoca: no se pulsa, así que la selección de vehículo
+     * no cambia.
+     */
+
+    if (
+        destino &&
+        typeof destino.focus ===
+        "function"
+    ) {
+
+        destino.focus({
+            preventScroll: true
+        });
+
+    }
+
+
+    return true;
 
 }
 
