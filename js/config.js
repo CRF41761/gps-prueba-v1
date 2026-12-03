@@ -36,6 +36,25 @@ const CONFIG = {
         R1: "Norte",
         R2: "Interior",
         R3: "Sur"
+    },
+
+    crf: {
+
+        puntos: {
+
+            LA_GRANJA: {
+                nombre: "CRF La Granja de El Saler",
+                lat: 39.341839,
+                lng: -0.320019
+            }
+
+        },
+
+        salida: "LA_GRANJA",
+
+        regreso: "LA_GRANJA"
+
     }
 
 };
+
