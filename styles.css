@@ -996,19 +996,38 @@ button {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 6px;
 
     margin-bottom: 7px;
+}
+
+.vehicle-top--desconocido {
+    flex-wrap: wrap;
+}
+
+.vehicle-top--desconocido .vehicle-status {
+    flex-basis: 100%;
+    justify-content: flex-end;
 }
 
 .vehicle-name {
     display: flex;
     align-items: center;
+    flex: 1 1 auto;
+    min-width: 0;
 
     gap: 7px;
 
     font-size: 13px;
     font-weight: 700;
 color: #1E293B;
+}
+
+.vehicle-name > span:last-child {
+    overflow: hidden;
+
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .vehicle-icon {
@@ -1018,6 +1037,7 @@ color: #1E293B;
 .vehicle-status {
     display: flex;
     align-items: center;
+    flex: 0 0 auto;
 
     gap: 4px;
 
@@ -1027,6 +1047,7 @@ color: #1E293B;
     font-weight: 700;
 
     text-transform: uppercase;
+    white-space: nowrap;
 }
 
 .vehicle-status-dot {
@@ -1036,6 +1057,22 @@ color: #1E293B;
     border-radius: 50%;
 
     background: #43a047;
+}
+
+.vehicle-status.estado-inactivo,
+.vehicle-status.estado-desconocido {
+    color: #475569;
+}
+
+.vehicle-status.estado-inactivo .vehicle-status-dot {
+    background: #64748B;
+}
+
+.vehicle-status.estado-desconocido .vehicle-status-dot {
+    box-sizing: border-box;
+
+    background: transparent;
+    border: 1px solid #64748B;
 }
 
 .vehicle-meta {
@@ -1471,6 +1508,52 @@ color: #1E293B;
     line-height: 1.25;
 }
 
+.quick-action[hidden] {
+    display: none;
+}
+
+.quick-action.danger {
+    border-color: #D8A7A1;
+    background: #FBEDEA;
+    color: #7F1D1D;
+}
+
+.quick-action.danger:hover {
+    border-color: #B3261E;
+    background: #F8DEDA;
+    color: #7F1D1D;
+}
+
+.quick-action.danger .quick-action-icon {
+    background: #B3261E;
+    color: white;
+}
+
+.quick-action.danger:disabled {
+    opacity: 0.65;
+    cursor: wait;
+    transform: none;
+    box-shadow: none;
+}
+
+.estado-recalculo-global {
+    margin-top: 9px;
+    padding: 8px 10px;
+
+    border: 1px solid var(--border-secondary);
+    border-radius: 8px;
+
+    background: #F1F0EB;
+    color: #334155;
+
+    font-size: 11px;
+    line-height: 1.4;
+}
+
+.estado-recalculo-global[hidden] {
+    display: none;
+}
+
 #map {
     width: 100%;
     height: 100%;
@@ -1625,6 +1708,51 @@ color: #1E293B;
     border-radius: 50%;
 
     box-shadow: 0 1px 4px rgba(0,0,0,0.35);
+}
+
+
+/* ============================================================
+   PARADAS PLANIFICADAS EN MAPA · A-5
+============================================================ */
+
+.plan-stop-marker-wrapper {
+    background: transparent;
+    border: 0;
+}
+
+.plan-stop-marker {
+    width: 24px;
+    height: 24px;
+
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+
+    border-radius: 50%;
+    border: 3px solid #467886;
+
+    /* Texto oscuro sobre fondo claro: el contraste no depende
+       del color de la ruta, incluido el naranja de R3. */
+    background: #F8FAFC;
+    color: #0F172A;
+
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1;
+
+    box-shadow:
+        0 0 0 1px #0F172A,
+        0 2px 5px rgba(0,0,0,0.35);
+}
+
+.plan-stop-marker-selected {
+    border-width: 4px;
+
+    box-shadow:
+        0 0 0 2px #FFFFFF,
+        0 0 0 3px #0F172A,
+        0 3px 8px rgba(0,0,0,0.45);
 }
 
 
@@ -3024,10 +3152,6 @@ color: #1E293B;
     font-weight: 700;
 }
 
-.resumen-plan-vehiculo {
-    display: block;
-}
-
 .resumen-plan-datos {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3483,15 +3607,36 @@ color: #1E293B;
 
 .resumen-plan-vehiculo {
     display: flex;
-    align-items: center;
+    flex-direction: column;
+    align-items: stretch;
 
-    gap: 15px;
+    gap: 8px;
 
     margin-top: 8px;
 
     color: var(--muted);
 
     font-size: 9px;
+}
+
+.resumen-plan-vehiculo .titulo-bloque-plan {
+    margin-bottom: 0;
+}
+
+.resumen-plan-vehiculo .plan-modificado {
+    margin-top: 0;
+}
+
+.resumen-plan-vehiculo .boton-guardar-planificacion {
+    width: 100%;
+    max-width: 160px;
+
+    margin: 0 auto;
+
+    white-space: normal;
+    line-height: 1.25;
+
+    min-height: 44px;
 }
 
 .resumen-plan-vehiculo strong {
@@ -3806,6 +3951,7 @@ color: #1E293B;
     border-radius: 5px;
 
     background: var(--surface);
+    color: var(--text);
 
     font-size: 9px;
 }
@@ -4703,4 +4849,1356 @@ UTILIDAD · ELEMENTOS OCULTOS
     border-color: #B9D3DA;
     background: #E8F1F4;
     color: #345E6A;
+}
+
+
+/* ============================================================
+   PANEL · BUSCAR DIRECCIÓN
+============================================================ */
+
+/* Bloqueo del fondo propio del buscador: independiente de
+   body.modal-aviso-abierto, de modo que cerrar uno de los dos
+   modales no desbloquee el fondo mientras el otro siga abierto. */
+
+body.buscador-abierto {
+    overflow: hidden;
+    overscroll-behavior: contain;
+}
+
+.crf-buscador {
+    position: fixed;
+    inset: 0;
+
+    z-index: 2900;
+
+    display: flex;
+    align-items: center;
+    justify-content: center;
+
+    padding: 18px;
+}
+
+.crf-buscador-fondo {
+    position: absolute;
+    inset: 0;
+
+    background: rgba(15, 23, 42, 0.45);
+}
+
+.crf-buscador-contenido {
+    position: relative;
+
+    width: min(520px, 100%);
+    max-height: calc(100vh - 36px);
+
+    display: flex;
+    flex-direction: column;
+
+    overflow: hidden;
+    overscroll-behavior: contain;
+
+    background: #F1F0EB;
+    color: #1E293B;
+
+    border: 1px solid var(--border-secondary);
+    border-radius: 12px;
+
+    box-shadow: 0 18px 50px rgba(15, 23, 42, 0.30);
+}
+
+.crf-buscador-cabecera {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+
+    gap: 12px;
+
+    padding: 16px 18px 12px;
+
+    border-bottom: 1px solid #CBD5D0;
+}
+
+.crf-buscador-cabecera .eyebrow {
+    color: #52657A;
+}
+
+.crf-buscador-cabecera h2 {
+    margin: 2px 0 0;
+
+    font-size: 18px;
+    line-height: 1.2;
+
+    color: #1E293B;
+}
+
+.crf-buscador-cerrar {
+    width: 32px;
+    height: 32px;
+
+    flex: 0 0 32px;
+
+    display: flex;
+    align-items: center;
+    justify-content: center;
+
+    padding: 0;
+
+    border: 1px solid #B8C4BE;
+    border-radius: 7px;
+
+    background: #FFFFFF;
+    color: #334155;
+
+    font-size: 21px;
+    line-height: 1;
+
+    cursor: pointer;
+}
+
+.crf-buscador-cerrar:hover {
+    background: #F8FAF9;
+}
+
+.crf-buscador-cerrar:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
+.crf-buscador-formulario {
+    display: flex;
+    flex-direction: column;
+
+    gap: 10px;
+}
+
+.crf-buscador-formulario:not(:empty) {
+    padding: 16px 18px 0;
+}
+
+.crf-buscador-resultados {
+    display: flex;
+    flex-direction: column;
+
+    gap: 8px;
+
+    padding: 16px 18px 18px;
+
+    overflow-y: auto;
+
+    overscroll-behavior: contain;
+}
+
+.crf-buscador-pista {
+    margin: 0;
+
+    color: #52657A;
+
+    font-size: 13px;
+    line-height: 1.45;
+}
+
+.crf-buscador-resultados .crf-buscador-pista:only-child {
+    padding: 2px 0;
+}
+
+@media (max-width: 520px) {
+
+    .crf-buscador {
+        align-items: flex-end;
+
+        padding: 10px;
+    }
+
+    .crf-buscador-contenido {
+        width: 100%;
+        max-height: calc(100vh - 20px);
+    }
+
+    .crf-buscador-cabecera {
+        padding: 14px 14px 10px;
+    }
+
+    .crf-buscador-formulario:not(:empty) {
+        padding: 14px 14px 0;
+    }
+
+    .crf-buscador-resultados {
+        padding: 14px;
+    }
+}
+
+
+/* --- Campo, botón, carga y resultados --- */
+
+.crf-buscador-formulario-busqueda {
+    display: flex;
+
+    gap: 8px;
+}
+
+.crf-buscador-campo {
+    flex: 1 1 auto;
+
+    min-width: 0;
+
+    padding: 9px 11px;
+
+    border: 1px solid #B8C4BE;
+    border-radius: 8px;
+
+    background: #FFFFFF;
+    color: #1E293B;
+
+    font-family: inherit;
+    font-size: 14px;
+}
+
+.crf-buscador-campo:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 1px;
+}
+
+.crf-buscador-buscar {
+    flex: 0 0 auto;
+
+    padding: 9px 16px;
+
+    border: 1px solid var(--primary-dark);
+    border-radius: 8px;
+
+    background: var(--primary);
+    color: #FFFFFF;
+
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 800;
+
+    cursor: pointer;
+}
+
+.crf-buscador-buscar:hover {
+    background: var(--primary-dark);
+}
+
+.crf-buscador-buscar:focus-visible {
+    outline: 2px solid var(--primary-dark);
+    outline-offset: 2px;
+}
+
+.crf-buscador-cargando {
+    display: flex;
+    align-items: center;
+
+    gap: 8px;
+
+    color: #52657A;
+
+    font-size: 13px;
+}
+
+.crf-buscador-spinner {
+    width: 14px;
+    height: 14px;
+
+    flex: 0 0 14px;
+
+    border: 2px solid #B8C4BE;
+    border-top-color: var(--primary);
+    border-radius: 50%;
+
+    animation: crf-buscador-girar 0.8s linear infinite;
+}
+
+@keyframes crf-buscador-girar {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+.crf-buscador-mensaje {
+    margin: 0;
+
+    color: #52657A;
+
+    font-size: 13px;
+    line-height: 1.45;
+}
+
+.crf-buscador-mensaje.es-aviso {
+    color: #7A4A00;
+}
+
+.crf-buscador-mensaje.es-error {
+    color: #B3261E;
+}
+
+.crf-buscador-lista {
+    display: flex;
+    flex-direction: column;
+
+    gap: 8px;
+
+    margin: 0;
+    padding: 0;
+
+    list-style: none;
+}
+
+.crf-buscador-lista li {
+    display: flex;
+}
+
+.crf-buscador-resultado {
+    display: flex;
+    flex-direction: column;
+
+    gap: 2px;
+
+    width: 100%;
+
+    padding: 10px 12px;
+
+    border: 1px solid #D5DBD6;
+    border-radius: 9px;
+
+    background: #FFFFFF;
+
+    font-family: inherit;
+    text-align: left;
+
+    cursor: pointer;
+}
+
+.crf-buscador-resultado:hover {
+    border-color: #9AA79C;
+    background: #F8FAF8;
+}
+
+.crf-buscador-resultado:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
+/* Resultado sin coordenadas válidas: no seleccionable. */
+
+.crf-buscador-resultado.es-invalido {
+    opacity: 0.65;
+
+    cursor: default;
+}
+
+.crf-buscador-resultado.es-invalido:hover {
+    border-color: #D5DBD6;
+    background: #FFFFFF;
+}
+
+.crf-buscador-resultado-nombre {
+    color: #1E293B;
+
+    font-size: 13px;
+    font-weight: 700;
+    line-height: 1.3;
+}
+
+.crf-buscador-resultado-detalle {
+    color: #52657A;
+
+    font-size: 12px;
+    line-height: 1.35;
+}
+
+.crf-buscador-resultado-coords {
+    color: #7C8794;
+
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 520px) {
+
+    .crf-buscador-campo {
+        font-size: 16px;
+    }
+}
+
+
+/* ============================================================
+   B7.1 · HISTORIAL DE CONFIRMACIONES
+============================================================ */
+
+.historial-panel {
+    min-width: 0;
+}
+
+.historial-filtros {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+
+    gap: 10px;
+
+    margin-bottom: 12px;
+}
+
+.historial-campo {
+    display: flex;
+    flex-direction: column;
+
+    gap: 4px;
+
+    min-width: 170px;
+}
+
+.historial-campo span {
+    color: var(--muted);
+
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.45px;
+    text-transform: uppercase;
+}
+
+.historial-input,
+.historial-select {
+    min-height: 34px;
+
+    padding: 6px 8px;
+
+    border: 1px solid var(--border-secondary);
+    border-radius: 7px;
+
+    background: var(--surface);
+    color: var(--text);
+
+    font-size: 11px;
+}
+
+.historial-input:focus,
+.historial-select:focus {
+    outline: none;
+
+    border-color: var(--primary);
+
+    box-shadow:
+        0 0 0 2px rgba(70,120,134,0.08);
+}
+
+.historial-boton-hoy {
+    min-height: 34px;
+}
+
+.historial-mensaje {
+    margin: 8px 0;
+    padding: 9px 11px;
+
+    border-radius: 7px;
+
+    font-size: 11px;
+    line-height: 1.4;
+}
+
+.historial-cargando {
+    border: 1px solid var(--border-divider);
+
+    background: var(--surface-soft);
+    color: var(--muted);
+}
+
+.historial-error {
+    border: 1px solid rgba(198,40,40,0.55);
+
+    background: rgba(198,40,40,0.14);
+    color: #FFD7D7;
+}
+
+.historial-resultados {
+    display: flex;
+    flex-direction: column;
+
+    gap: 10px;
+}
+
+.historial-vacio {
+    padding: 18px;
+
+    border: 1px dashed var(--border-secondary);
+    border-radius: 8px;
+
+    background: var(--surface-soft);
+    color: var(--muted);
+
+    font-size: 11px;
+    text-align: center;
+}
+
+.historial-grupo {
+    overflow: hidden;
+
+    border: 1px solid var(--border-secondary);
+    border-radius: 8px;
+
+    background: var(--surface-soft);
+}
+
+.historial-grupo-cabecera {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+
+    gap: 10px;
+
+    padding: 9px 11px;
+
+    border-bottom: 1px solid var(--border-divider);
+
+    background: rgba(0,0,0,0.08);
+}
+
+.historial-vehiculo {
+    font-size: 12px;
+    font-weight: 800;
+}
+
+.historial-ciclo {
+    margin-left: 8px;
+
+    color: var(--muted);
+
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.45px;
+    text-transform: uppercase;
+}
+
+.historial-grupo-meta {
+    color: var(--muted);
+
+    font-size: 10px;
+    white-space: nowrap;
+}
+
+.historial-tabla-wrapper {
+    width: 100%;
+
+    overflow-x: auto;
+    overflow-y: hidden;
+
+    -webkit-overflow-scrolling: touch;
+}
+
+.historial-tabla {
+    width: 100%;
+    min-width: 720px;
+
+    border-collapse: separate;
+    border-spacing: 0;
+
+    font-size: 10px;
+}
+
+.historial-tabla th {
+    padding: 7px 8px;
+
+    border-bottom: 1px solid var(--border-divider);
+
+    background: var(--surface);
+    color: var(--muted);
+
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.45px;
+    text-align: left;
+    text-transform: uppercase;
+    white-space: nowrap;
+}
+
+.historial-tabla td {
+    padding: 7px 8px;
+
+    border-bottom: 1px solid var(--border-divider);
+
+    color: var(--text);
+    vertical-align: middle;
+}
+
+.historial-tabla tbody tr:last-child td {
+    border-bottom: 0;
+}
+
+.historial-tabla tbody tr:hover {
+    background: var(--surface);
+}
+
+.historial-tipo {
+    display: inline-block;
+
+    padding: 2px 6px;
+
+    border-radius: 999px;
+
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.3px;
+}
+
+.historial-tipo-confirma {
+    border: 1px solid rgba(46,125,50,0.55);
+
+    background: rgba(46,125,50,0.18);
+    color: #B9F0BB;
+}
+
+.historial-tipo-desconfirma {
+    border: 1px solid rgba(198,40,40,0.55);
+
+    background: rgba(198,40,40,0.16);
+    color: #FFD0D0;
+}
+
+.historial-marca-migracion {
+    display: inline-block;
+
+    margin-left: 6px;
+    padding: 2px 6px;
+
+    border: 1px solid rgba(245,124,0,0.55);
+    border-radius: 999px;
+
+    background: rgba(245,124,0,0.16);
+    color: #FFD9A8;
+
+    font-size: 8px;
+    font-weight: 800;
+    letter-spacing: 0.3px;
+}
+
+.historial-pie {
+    display: flex;
+    justify-content: center;
+
+    margin-top: 12px;
+}
+
+.historial-pie .boton-secundario {
+    min-width: 120px;
+}
+
+@media (max-width: 700px) {
+
+    .historial-filtros {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .historial-campo {
+        min-width: 0;
+    }
+
+    .historial-boton-hoy {
+        width: 100%;
+    }
+}
+
+
+/* ============================================================
+   B7.2 · DETALLE DEL ACONTECIMIENTO
+============================================================ */
+
+.historial-tabla {
+    min-width: 800px;
+}
+
+.historial-tabla th:last-child,
+.historial-tabla td:last-child {
+    width: 96px;
+
+    text-align: center;
+}
+
+.historial-fila-evento {
+    cursor: pointer;
+}
+
+.historial-fila-evento:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: -2px;
+}
+
+.historial-fila-resaltada {
+    outline: 2px solid var(--primary);
+    outline-offset: -2px;
+
+    background: rgba(70,120,134,0.22);
+}
+
+.historial-boton-detalle {
+    min-height: 27px;
+
+    padding: 4px 8px;
+
+    border: 1px solid var(--border-secondary);
+    border-radius: 5px;
+
+    background: var(--surface);
+    color: var(--text);
+
+    font-size: 9px;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.historial-boton-detalle:hover,
+.historial-boton-detalle:focus-visible {
+    border-color: var(--primary);
+
+    color: var(--primary);
+
+    outline: none;
+}
+
+.historial-detalle-overlay {
+    position: fixed;
+    inset: 0;
+
+    z-index: 2500;
+
+    display: flex;
+    align-items: center;
+    justify-content: center;
+
+    padding: 16px;
+
+    background: rgba(15,23,42,0.72);
+
+    overflow-y: auto;
+}
+
+.historial-detalle-overlay[hidden] {
+    display: none;
+}
+
+.historial-detalle-panel {
+    width: min(680px, 100%);
+    max-height: calc(100vh - 32px);
+
+    overflow-y: auto;
+
+    border: 1px solid var(--border-secondary);
+    border-radius: 12px;
+
+    background: var(--surface);
+    box-shadow:
+        0 18px 48px rgba(0,0,0,0.32);
+}
+
+.historial-detalle-cabecera {
+    position: sticky;
+    top: 0;
+
+    z-index: 1;
+
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+
+    gap: 12px;
+
+    padding: 14px 16px;
+
+    border-bottom: 1px solid var(--border-divider);
+
+    background: var(--surface);
+}
+
+.historial-detalle-cabecera h2 {
+    margin: 2px 0 0;
+
+    font-size: 16px;
+}
+
+.historial-detalle-cerrar {
+    min-width: 36px;
+    min-height: 36px;
+
+    padding: 0;
+
+    border: 1px solid var(--border-secondary);
+    border-radius: 8px;
+
+    background: var(--surface-soft);
+    color: var(--text);
+
+    font-size: 22px;
+    line-height: 1;
+}
+
+.historial-detalle-cerrar:hover,
+.historial-detalle-cerrar:focus-visible {
+    border-color: var(--primary);
+
+    color: var(--primary);
+
+    outline: none;
+}
+
+.historial-detalle-contenido {
+    padding: 14px 16px 18px;
+}
+
+.historial-detalle-resumen {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+
+    gap: 8px;
+
+    margin-bottom: 12px;
+    padding: 10px 12px;
+
+    border: 1px solid var(--border-secondary);
+    border-radius: 8px;
+
+    background: var(--surface-soft);
+}
+
+.historial-detalle-vehiculo {
+    font-size: 12px;
+}
+
+.historial-detalle-ciclo,
+.historial-detalle-fecha {
+    color: var(--muted);
+
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+    text-transform: uppercase;
+}
+
+.historial-detalle-lista {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+
+    gap: 10px;
+
+    margin: 0;
+}
+
+.historial-detalle-campo {
+    min-width: 0;
+
+    padding: 9px 10px;
+
+    border: 1px solid var(--border-divider);
+    border-radius: 7px;
+
+    background: var(--surface-soft);
+}
+
+.historial-detalle-campo dt {
+    margin-bottom: 4px;
+
+    color: var(--muted);
+
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.45px;
+    text-transform: uppercase;
+}
+
+.historial-detalle-campo dd {
+    margin: 0;
+
+    color: var(--text);
+
+    font-size: 11px;
+    line-height: 1.45;
+
+    overflow-wrap: anywhere;
+}
+
+.historial-detalle-campo-motivo,
+.historial-detalle-campo-hash {
+    grid-column: 1 / -1;
+}
+
+.historial-detalle-campo-motivo dd {
+    white-space: pre-wrap;
+}
+
+.historial-detalle-referencia {
+    font-family:
+        ui-monospace,
+        SFMono-Regular,
+        Menlo,
+        Consolas,
+        monospace;
+
+    font-size: 10px;
+
+    overflow-wrap: anywhere;
+}
+
+.historial-detalle-enlace {
+    margin-left: 6px;
+
+    padding: 4px 7px;
+
+    border: 1px solid var(--primary);
+    border-radius: 5px;
+
+    background: transparent;
+    color: var(--text);
+
+    font-size: 9px;
+    font-weight: 700;
+}
+
+.historial-detalle-enlace:hover,
+.historial-detalle-enlace:focus-visible {
+    background: var(--primary);
+
+    color: white;
+
+    outline: none;
+}
+
+@media (max-width: 620px) {
+
+    .historial-detalle-overlay {
+        align-items: flex-start;
+
+        padding: 8px;
+    }
+
+    .historial-detalle-panel {
+        max-height: calc(100vh - 16px);
+    }
+
+    .historial-detalle-lista {
+        grid-template-columns: 1fr;
+    }
+
+    .historial-detalle-campo-motivo,
+    .historial-detalle-campo-hash {
+        grid-column: auto;
+    }
+}
+
+
+/* ============================================================
+   B7.3 · ESTADO ACTUAL E INCONSISTENCIAS
+============================================================ */
+
+.historial-contexto {
+    display: flex;
+    flex-direction: column;
+
+    gap: 10px;
+
+    margin-bottom: 12px;
+}
+
+.historial-estado-actual,
+.historial-inconsistencias {
+    padding: 11px 12px;
+
+    border: 1px solid var(--border-secondary);
+    border-radius: 8px;
+
+    background: var(--surface-soft);
+}
+
+.historial-seccion-cabecera,
+.historial-inconsistencias-cabecera {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+
+    gap: 10px;
+
+    margin-bottom: 10px;
+}
+
+.historial-seccion-cabecera h3 {
+    margin: 2px 0 0;
+
+    font-size: 13px;
+}
+
+.historial-seccion-meta {
+    color: var(--muted);
+
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+    white-space: nowrap;
+}
+
+.historial-estado-contenido {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+
+    gap: 10px;
+}
+
+.historial-estado-vehiculo {
+    min-width: 0;
+
+    overflow: hidden;
+
+    border: 1px solid var(--border-divider);
+    border-radius: 8px;
+
+    background: var(--surface);
+}
+
+.historial-estado-cabecera {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+
+    gap: 8px;
+
+    padding: 8px 10px;
+
+    border-bottom: 1px solid var(--border-divider);
+}
+
+.historial-estado-identidad {
+    display: flex;
+    flex-direction: column;
+
+    gap: 2px;
+
+    min-width: 0;
+}
+
+.historial-estado-vehiculo-id {
+    overflow: hidden;
+
+    font-size: 12px;
+    font-weight: 800;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.historial-estado-ciclo {
+    color: var(--muted);
+
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+    text-transform: uppercase;
+}
+
+.historial-estado-badge {
+    flex-shrink: 0;
+
+    padding: 3px 7px;
+
+    border-radius: 999px;
+
+    font-size: 8px;
+    font-weight: 800;
+    letter-spacing: 0.3px;
+    white-space: nowrap;
+}
+
+.historial-estado-badge-confirmada {
+    border: 1px solid rgba(46,125,50,0.55);
+
+    background: rgba(46,125,50,0.18);
+    color: #B9F0BB;
+}
+
+.historial-estado-badge-sin-confirmar {
+    border: 1px solid rgba(245,124,0,0.55);
+
+    background: rgba(245,124,0,0.16);
+    color: #FFD9A8;
+}
+
+.historial-estado-badge-invalida {
+    border: 1px solid rgba(198,40,40,0.55);
+
+    background: rgba(198,40,40,0.16);
+    color: #FFD0D0;
+}
+
+.historial-estado-datos {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+
+    gap: 7px;
+
+    margin: 0;
+    padding: 9px 10px;
+}
+
+.historial-estado-campo {
+    min-width: 0;
+}
+
+.historial-estado-campo dt {
+    margin-bottom: 2px;
+
+    color: var(--muted);
+
+    font-size: 8px;
+    font-weight: 800;
+    letter-spacing: 0.35px;
+    text-transform: uppercase;
+}
+
+.historial-estado-campo dd {
+    margin: 0;
+
+    color: var(--text);
+
+    font-size: 10px;
+    line-height: 1.4;
+
+    overflow-wrap: anywhere;
+}
+
+.historial-estado-campo-ultimo {
+    grid-column: 1 / -1;
+}
+
+.historial-estado-aviso {
+    margin: 0 10px 10px;
+    padding: 6px 8px;
+
+    border: 1px solid rgba(245,124,0,0.45);
+    border-radius: 6px;
+
+    background: rgba(245,124,0,0.12);
+    color: #FFD9A8;
+
+    font-size: 9px;
+    line-height: 1.4;
+}
+
+.historial-nota-ciclos {
+    margin: 9px 0 0;
+
+    color: var(--muted);
+
+    font-size: 9px;
+    line-height: 1.4;
+}
+
+.historial-inconsistencias-cabecera {
+    align-items: baseline;
+
+    margin-bottom: 8px;
+}
+
+.historial-inconsistencias-titulo {
+    font-size: 11px;
+    font-weight: 800;
+}
+
+.historial-inconsistencias-resumen {
+    color: var(--muted);
+
+    font-size: 9px;
+    font-weight: 700;
+    text-align: right;
+}
+
+.historial-inconsistencias-contenido {
+    display: flex;
+    flex-direction: column;
+
+    gap: 9px;
+}
+
+.historial-inconsistencias-bloque h4 {
+    margin: 0 0 5px;
+
+    color: var(--muted);
+
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+    text-transform: uppercase;
+}
+
+.historial-inconsistencias-cuenta {
+    display: inline-block;
+
+    min-width: 16px;
+    margin-left: 4px;
+    padding: 1px 5px;
+
+    border-radius: 999px;
+
+    background: var(--surface);
+    color: var(--text);
+
+    font-size: 8px;
+    text-align: center;
+}
+
+.historial-inconsistencias-bloqueantes h4 {
+    color: #FFD0D0;
+}
+
+.historial-inconsistencias-informativos h4 {
+    color: #FFD9A8;
+}
+
+.historial-inconsistencias-lista {
+    display: flex;
+    flex-direction: column;
+
+    gap: 5px;
+}
+
+.historial-inconsistencia {
+    border: 1px solid var(--border-divider);
+    border-radius: 6px;
+
+    background: var(--surface);
+}
+
+.historial-inconsistencia-resumen {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+
+    gap: 5px;
+
+    padding: 6px 8px;
+
+    cursor: pointer;
+
+    font-size: 9px;
+    line-height: 1.4;
+}
+
+.historial-inconsistencia-resumen:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: -2px;
+}
+
+.historial-inconsistencia-categoria {
+    color: var(--text);
+
+    font-weight: 800;
+}
+
+.historial-inconsistencia-texto {
+    color: var(--muted);
+
+    overflow-wrap: anywhere;
+}
+
+.historial-inconsistencia-detalle {
+    padding: 0 8px 8px;
+
+    border-top: 1px solid var(--border-divider);
+}
+
+.historial-inconsistencia-detalle p {
+    margin: 7px 0 0;
+
+    color: var(--muted);
+
+    font-size: 9px;
+    line-height: 1.4;
+}
+
+.historial-inconsistencia-lista {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+
+    gap: 6px;
+
+    margin: 7px 0 0;
+}
+
+.historial-inconsistencia-campo {
+    min-width: 0;
+}
+
+.historial-inconsistencia-campo dt {
+    margin-bottom: 1px;
+
+    color: var(--muted);
+
+    font-size: 8px;
+    font-weight: 800;
+    letter-spacing: 0.3px;
+    text-transform: uppercase;
+}
+
+.historial-inconsistencia-campo dd {
+    margin: 0;
+
+    color: var(--text);
+
+    font-size: 9px;
+    line-height: 1.4;
+
+    overflow-wrap: anywhere;
+}
+
+.historial-inconsistencias-error,
+.historial-error-local {
+    padding: 8px 9px;
+
+    border: 1px solid rgba(198,40,40,0.55);
+    border-radius: 6px;
+
+    background: rgba(198,40,40,0.14);
+    color: #FFD7D7;
+
+    font-size: 9px;
+    line-height: 1.4;
+}
+
+@media (max-width: 620px) {
+
+    .historial-estado-datos,
+    .historial-inconsistencia-lista {
+        grid-template-columns: 1fr;
+    }
+
+    .historial-estado-campo-ultimo {
+        grid-column: auto;
+    }
+
+    .historial-seccion-cabecera,
+    .historial-inconsistencias-cabecera {
+        flex-direction: column;
+    }
+
+    .historial-inconsistencias-resumen {
+        text-align: left;
+    }
+}
+
+
+/* ============================================================
+   B7.4 · ACCESO AL HISTORIAL DESDE CADA VEHÍCULO
+============================================================ */
+
+.acciones-bloque-confirmacion {
+
+    display: flex;
+
+    flex-wrap: wrap;
+
+    gap: 8px;
+
+    align-items: center;
+}
+
+
+.boton-historial-vehiculo {
+
+    white-space: nowrap;
 }
