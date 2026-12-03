@@ -7,6 +7,7 @@ var mapa = null;
 
 var capas = {
     rutas: null,
+    paradas: null,
     puntos: null,
     avisos: null,
     vehiculos: null
@@ -16,6 +17,9 @@ var marcadoresVehiculos = {};
 var posicionesVehiculos = {};
 
 var marcadoresAvisos = {};
+
+/* A-5 · paradas planificadas numeradas, por vehículo. */
+var marcadoresParadas = {};
 
 var CENTRO_VALENCIA = [39.4699, -0.3763];
 
@@ -181,6 +185,10 @@ function inicializarMapa() {
 
 
     capas.rutas = L.layerGroup().addTo(mapa);
+
+    /* A-5 · capa independiente para las paradas planificadas. */
+    capas.paradas = L.layerGroup().addTo(mapa);
+
     capas.puntos = L.layerGroup().addTo(mapa);
     capas.avisos = L.layerGroup().addTo(mapa);
     capas.vehiculos = L.layerGroup().addTo(mapa);
@@ -351,16 +359,33 @@ function obtenerCoordenadasRutaCalculadaMapa(plan) {
 }
 
 
-function dibujarRutaCalculadaSeleccionada() {
+function rutaCalculadaVisibleMapa(rutaId) {
 
-    var vehiculoId =
-        obtenerVehiculoPlanSeleccionadoMapa();
-
-
-    if (!vehiculoId) {
-        return;
+    if (!rutaId) {
+        return true;
     }
 
+
+    var casilla =
+        document.getElementById(
+            "capa-ruta-" +
+            String(rutaId)
+                .trim()
+                .toUpperCase()
+        );
+
+
+    return (
+        !casilla ||
+        casilla.checked !== false
+    );
+}
+
+
+function dibujarRutaCalculadaPlanMapa(
+    vehiculoId,
+    seleccionada
+) {
 
     var plan =
         obtenerPlanMapa(
@@ -383,36 +408,106 @@ function dibujarRutaCalculadaSeleccionada() {
         String(
             plan.rutaActiva ||
             ""
-        ).toUpperCase();
+        )
+            .trim()
+            .toUpperCase();
 
 
+    if (!rutaCalculadaVisibleMapa(rutaId)) {
+        return;
+    }
+
+
+    /*
+     * Las rutas calculadas son propuestas: no existe todavía
+     * un estado de confirmación de ruta. La línea discontinua
+     * reserva la línea continua para una futura ruta confirmada.
+     */
     var linea = L.polyline(
         coordenadas,
         {
             color: obtenerColorRuta(rutaId),
-            weight: 6,
-            opacity: 0.95,
+            weight: seleccionada ? 7 : 5,
+            opacity: seleccionada ? 0.95 : 0.8,
+            dashArray: "8 6",
             lineJoin: "round"
         }
     );
 
 
     linea.bindPopup(
-        "<strong>Recorrido calculado</strong><br>" +
+        "<strong>Ruta propuesta</strong><br>" +
         "Vehículo: " +
-        escaparHTML(vehiculoId) +
+        escaparHTML(
+            plan.vehiculoId ||
+            vehiculoId
+        ) +
         "<br>" +
         "Ruta diaria: " +
         escaparHTML(
-            rutaId || "Sin ruta asignada"
+            rutaId ||
+            "Sin ruta asignada"
         ) +
         "<br><small>" +
-        "Trazado real devuelto por el cálculo de rutas." +
+        "Trazado real calculado. Pendiente de confirmación." +
         "</small>"
     );
 
 
     linea.addTo(capas.rutas);
+}
+
+
+function dibujarRutasCalculadas() {
+
+    if (
+        typeof planificacionDia === "undefined" ||
+        !planificacionDia ||
+        typeof planificacionDia !== "object"
+    ) {
+        return;
+    }
+
+
+    var ids =
+        Object.keys(
+            planificacionDia
+        );
+
+
+    var seleccionado =
+        obtenerVehiculoPlanSeleccionadoMapa();
+
+
+    /*
+     * Primero las no seleccionadas; la seleccionada se dibuja
+     * al final para que quede por encima del resto.
+     */
+    ids.forEach(
+        function(vehiculoId) {
+
+            if (vehiculoId === seleccionado) {
+                return;
+            }
+
+
+            dibujarRutaCalculadaPlanMapa(
+                vehiculoId,
+                false
+            );
+
+        }
+    );
+
+
+    if (seleccionado) {
+
+        dibujarRutaCalculadaPlanMapa(
+            seleccionado,
+            true
+        );
+
+    }
 }
 
 
@@ -422,45 +517,326 @@ function dibujarRutas() {
 
     capas.rutas.clearLayers();
 
-    var rutas = obtenerRutasGeometricasMock();
+    /*
+     * La representación operativa solo contiene rutas diarias
+     * calculadas. Las polilíneas de referencia/simulación no se
+     * dibujan aquí.
+     */
+    dibujarRutasCalculadas();
 
-    rutas.forEach(function(ruta) {
-
-        var casilla = document.getElementById(
-            "capa-ruta-" + String(ruta.ruta_id).toUpperCase()
-        );
-
-        if (casilla && !casilla.checked) return;
-
-        var linea = L.polyline(
-            ruta.coordenadas,
-            {
-                color: obtenerColorRuta(ruta.ruta_id),
-                weight: 5,
-                opacity: 0.78,
-                lineJoin: "round"
-            }
-        );
-
-
-        linea.bindPopup(
-            "<strong>" +
-            escaparHTML(ruta.nombre) +
-            "</strong><br>" +
-            "Trazado estático de referencia<br>" +
-            "<small>No es el recorrido diario calculado. " +
-            "La posición GPS del vehículo se muestra por separado.</small>"
-        );
-
-
-        linea.addTo(capas.rutas);
-    });
-
-
-    dibujarRutaCalculadaSeleccionada();
+    /*
+     * A-5 · único punto de sincronización de las paradas
+     * numeradas: todos los refrescos que ya llaman a
+     * dibujarRutas() reconstruyen también esta capa.
+     */
+    dibujarParadasPlanMapa();
 }
 
 
+/*
+ * A-5 · Paradas planificadas numeradas.
+ *
+ * Se dibujan todas las paradas de todos los vehículos. El número
+ * es el orden vivo dentro de plan.paradas (index + 1), el mismo
+ * que muestra la lista HTML. La capa se limpia y reconstruye en
+ * cada llamada: nunca quedan marcadores duplicados ni números
+ * antiguos tras añadir, eliminar, subir, bajar u optimizar.
+ */
+function dibujarParadasPlanMapa() {
+
+    if (!capas.paradas) return;
+
+    capas.paradas.clearLayers();
+
+    marcadoresParadas = {};
+
+
+    if (
+        typeof planificacionDia === "undefined" ||
+        !planificacionDia ||
+        typeof planificacionDia !== "object"
+    ) {
+        return;
+    }
+
+
+    var seleccionado =
+        obtenerVehiculoPlanSeleccionadoMapa();
+
+
+    /* Primero los no seleccionados; el seleccionado al final
+       para que quede por encima. */
+    Object.keys(planificacionDia).forEach(
+        function(vehiculoId) {
+
+            if (vehiculoId === seleccionado) {
+                return;
+            }
+
+
+            dibujarParadasPlanVehiculoMapa(
+                vehiculoId,
+                false
+            );
+        }
+    );
+
+
+    if (seleccionado) {
+
+        dibujarParadasPlanVehiculoMapa(
+            seleccionado,
+            true
+        );
+    }
+}
+
+
+function dibujarParadasPlanVehiculoMapa(
+    vehiculoId,
+    seleccionado
+) {
+
+    var plan =
+        obtenerPlanMapa(
+            vehiculoId
+        );
+
+
+    if (
+        !plan ||
+        !Array.isArray(plan.paradas)
+    ) {
+        return;
+    }
+
+
+    var rutaId =
+        String(
+            plan.rutaActiva ||
+            plan.rutaHabitual ||
+            ""
+        )
+            .trim()
+            .toUpperCase();
+
+
+    var color =
+        obtenerColorRuta(
+            rutaId
+        );
+
+
+    var calculos =
+        plan.calculosTemporales &&
+        plan.calculosTemporales.estado === "OK" &&
+        Array.isArray(plan.calculosTemporales.paradas)
+            ? plan.calculosTemporales.paradas
+            : [];
+
+
+    plan.paradas.forEach(
+        function(parada, index) {
+
+            var lat =
+                obtenerLatMapa(
+                    parada
+                );
+
+
+            var lng =
+                obtenerLngMapa(
+                    parada
+                );
+
+
+            if (
+                !coordenadasValidasMapa(
+                    lat,
+                    lng
+                )
+            ) {
+                return;
+            }
+
+
+            var numero =
+                index + 1;
+
+
+            var calculo =
+                calculos[index];
+
+
+            var eta =
+                calculo &&
+                esHoraValidaMapa(
+                    calculo.horaLlegada
+                )
+                    ? calculo.horaLlegada
+                    : null;
+
+
+            var clase =
+                "plan-stop-marker" +
+                (seleccionado
+                    ? " plan-stop-marker-selected"
+                    : "");
+
+
+            var icono =
+                L.divIcon({
+                    className:
+                        "plan-stop-marker-wrapper" +
+                        (seleccionado
+                            ? " plan-stop-marker-wrapper-selected"
+                            : ""),
+                    html:
+                        '<div class="' +
+                        clase +
+                        '" style="border-color:' +
+                        color +
+                        '" title="Parada ' +
+                        numero +
+                        ' · ' +
+                        escaparHTML(
+                            String(vehiculoId)
+                        ) +
+                        '">' +
+                        numero +
+                        "</div>",
+                    iconSize: [24, 24],
+                    iconAnchor: [12, 12],
+                    popupAnchor: [0, -12]
+                });
+
+
+            var marker =
+                L.marker(
+                    [lat, lng],
+                    {
+                        icon: icono,
+                        zIndexOffset:
+                            seleccionado
+                                ? 950
+                                : 400
+                    }
+                );
+
+
+            marker.bindPopup(
+                crearPopupParadaMapa(
+                    vehiculoId,
+                    parada,
+                    numero,
+                    rutaId,
+                    eta
+                )
+            );
+
+
+            marker.addTo(
+                capas.paradas
+            );
+
+
+            marcadoresParadas[
+                String(vehiculoId) +
+                ":" +
+                index
+            ] = marker;
+        }
+    );
+}
+
+
+function esHoraValidaMapa(valor) {
+
+    if (typeof valor !== "string") {
+        return false;
+    }
+
+
+    var coincidencia =
+        valor.trim().match(
+            /^(\d{1,2}):(\d{2})$/
+        );
+
+
+    if (!coincidencia) {
+        return false;
+    }
+
+
+    var horas =
+        Number(coincidencia[1]);
+
+
+    var minutos =
+        Number(coincidencia[2]);
+
+
+    return horas <= 23 && minutos <= 59;
+}
+
+
+function crearPopupParadaMapa(
+    vehiculoId,
+    parada,
+    numero,
+    rutaId,
+    eta
+) {
+
+    var nombre =
+        parada &&
+        (parada.nombre || parada.nombre_punto || parada.descripcion)
+            ? String(
+                parada.nombre ||
+                parada.nombre_punto ||
+                parada.descripcion
+            )
+            : "Parada sin nombre";
+
+
+    var estado =
+        parada && parada.estado
+            ? String(parada.estado).toUpperCase()
+            : "SIN ESTADO";
+
+
+    return (
+        "<strong>Parada " +
+        numero +
+        "</strong><br>" +
+        "Vehículo: " +
+        escaparHTML(
+            String(vehiculoId)
+        ) +
+        "<br>" +
+        escaparHTML(nombre) +
+        "<br>" +
+        "Estado: " +
+        escaparHTML(estado) +
+        "<br>" +
+        "ETA: " +
+        (eta
+            ? escaparHTML(eta)
+            : "No disponible") +
+        (rutaId
+            ? "<br><small>Ruta: " +
+              escaparHTML(rutaId) +
+              "</small>"
+            : "")
+    );
+}
+
+
+/*
+ * SIMULACIÓN · Conservada únicamente como dato de prueba.
+ * No se llama desde dibujarRutas(): la representación operativa
+ * usa exclusivamente las geometrías calculadas de cada plan.
+ */
 function obtenerRutasGeometricasMock() {
 
     return [
@@ -2079,6 +2455,21 @@ function activarSeleccionPuntoMapa(
     modoSeleccionNuevoPunto = true;
 
 
+    /*
+     * A-5 · durante la selección de un punto, las paradas
+     * numeradas se retiran para que ningún marcador intercepte el
+     * clic que debe llegar al mapa.
+     */
+    if (
+        mapa &&
+        capas.paradas &&
+        typeof mapa.hasLayer === "function" &&
+        mapa.hasLayer(capas.paradas)
+    ) {
+        mapa.removeLayer(capas.paradas);
+    }
+
+
     if (mapa && mapa.getContainer()) {
 
         mapa.getContainer().style.cursor =
@@ -2104,6 +2495,20 @@ function desactivarSeleccionPuntoMapa() {
 
         mapa.getContainer().style.cursor =
             "";
+    }
+
+
+    /*
+     * A-5 · al salir del modo de selección se recupera la capa
+     * de paradas ya construida, sin volver a calcular nada.
+     */
+    if (
+        mapa &&
+        capas.paradas &&
+        typeof mapa.hasLayer === "function" &&
+        !mapa.hasLayer(capas.paradas)
+    ) {
+        capas.paradas.addTo(mapa);
     }
 
 
