@@ -14,7 +14,7 @@ const CONFIG = {
     api: {
 
         url:
-            "https://script.google.com/macros/s/AKfycbz9cowY8r7adCxP5eFFMCH9yaXTl1a5g5VpETQBXJuS_IFas--YpWgquuKBk4oiL9qw/exec"
+            "https://script.google.com/macros/s/AKfycbztxRqwKhs9n6brSGkRLNubkLw5-8LAN3x4ob91cvmHa5jmfuXdxGd_D8pbRU-0Hw/exec"
     },
 
     osrm: {
