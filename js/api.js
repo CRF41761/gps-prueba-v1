@@ -39,6 +39,23 @@ const TIMEOUT_ELIMINAR_AVISO_MS = 15000;
 
 
 /*
+ * BLOQUE B2 · confirmaciones de planificación.
+ *
+ * La consulta GET es de solo lectura: se puede reintentar sin
+ * riesgo y tiene un timeout corto.
+ *
+ * Los dos POST (confirmar y desconfirmar) no se reintentan
+ * automáticamente: si la respuesta se pierde, el resultado es
+ * desconocido (mismo criterio que eliminar_planificacion).
+ */
+const TIMEOUT_CONFIRMAR_PLANIFICACION_MS = 15000;
+
+const TIMEOUT_DESCONFIRMAR_PLANIFICACION_MS = 15000;
+
+const TIMEOUT_CONFIRMACIONES_PLANIFICACION_MS = 10000;
+
+
+/*
  * Normaliza las claves de un aviso recibido por GET para que
  * la comprobación tolere diferencias de mayúsculas/minúsculas
  * en las cabeceras de la hoja.
@@ -312,6 +329,353 @@ async function enviarAccionAvisoGestion(
             incierto: false
         }
     );
+}
+
+
+/*
+ * BLOQUE B2 · token compartido de confirmación (D-9).
+ *
+ * NUNCA se escribe en este archivo ni en el repositorio: se
+ * inyecta en tiempo de ejecución en window.CONFIG_CONFIRMACION_TOKEN.
+ * Sin token, los POST de confirmación no se emiten.
+ */
+function obtenerTokenConfirmacionCliente() {
+
+    if (
+        typeof window !== "undefined" &&
+        window
+    ) {
+
+        const valor =
+            window.CONFIG_CONFIRMACION_TOKEN;
+
+
+        if (typeof valor === "string") {
+
+            return valor.trim();
+        }
+    }
+
+
+    return "";
+}
+
+
+/*
+ * BLOQUE B2 · POST de confirmación / desconfirmación.
+ *
+ * Envía exactamente los campos del contrato del backend, con el
+ * token ya resuelto, y devuelve siempre un objeto { ok }.
+ */
+async function enviarAccionConfirmacionPlanificacion(
+    payload,
+    timeoutMs
+) {
+
+    const cuerpo = {};
+
+
+    Object.keys(
+        payload || {}
+    ).forEach(
+        function(campo) {
+
+            cuerpo[campo] = payload[campo];
+        }
+    );
+
+
+    const tokenRecibido =
+        cuerpo.token;
+
+
+    const token =
+        typeof tokenRecibido === "string" &&
+        tokenRecibido.trim() !== ""
+            ? tokenRecibido.trim()
+            : obtenerTokenConfirmacionCliente();
+
+
+    if (token === "") {
+
+        return {
+            ok: false,
+            sinToken: true,
+            codigo: "SIN_TOKEN_CLIENTE",
+            error:
+                "Falta el token compartido de confirmación: no se ha enviado la petición."
+        };
+    }
+
+
+    cuerpo.token = token;
+
+
+    const controladorTimeout =
+        typeof AbortController === "function"
+            ? new AbortController()
+            : null;
+
+
+    let temporizadorTimeout = null;
+
+
+    if (controladorTimeout) {
+
+        temporizadorTimeout = window.setTimeout(
+            function() {
+                controladorTimeout.abort();
+            },
+            timeoutMs
+        );
+    }
+
+
+    let respuesta = null;
+
+
+    try {
+
+        respuesta = await fetch(
+            CONFIG.api.url,
+            {
+                method: "POST",
+
+                headers: {
+                    "Content-Type": "text/plain"
+                },
+
+                body: JSON.stringify(cuerpo),
+
+                signal:
+                    controladorTimeout
+                        ? controladorTimeout.signal
+                        : undefined
+            }
+        );
+
+    } catch (error) {
+
+        const haExpirado =
+            !!controladorTimeout &&
+            !!error &&
+            (
+                error.name === "AbortError" ||
+                error.code === 20
+            );
+
+
+        return {
+            ok: false,
+            timeout: haExpirado ? true : undefined,
+            codigo:
+                haExpirado
+                    ? "RESULTADO_DESCONOCIDO"
+                    : "RED",
+            error: haExpirado
+                ? "Tiempo de espera agotado: no se puede saber si el servidor ejecutó la operación"
+                : "No se ha podido conectar con el servidor"
+        };
+
+    } finally {
+
+        if (temporizadorTimeout !== null) {
+
+            window.clearTimeout(temporizadorTimeout);
+        }
+    }
+
+
+    if (respuesta.status !== 200) {
+
+        return {
+            ok: false,
+            codigo: "HTTP_" + respuesta.status,
+            error: `HTTP ${respuesta.status}`
+        };
+    }
+
+
+    let datos = null;
+
+
+    try {
+
+        datos = await respuesta.json();
+
+    } catch (error) {
+
+        return {
+            ok: false,
+            codigo: "RESPUESTA_INVALIDA",
+            error: "Respuesta no válida del servidor"
+        };
+    }
+
+
+    if (
+        !datos ||
+        typeof datos !== "object"
+    ) {
+
+        return {
+            ok: false,
+            codigo: "RESPUESTA_INVALIDA",
+            error: "Respuesta no válida del servidor"
+        };
+    }
+
+
+    if (datos.ok !== true) {
+
+        return {
+            ok: false,
+            codigo:
+                typeof datos.codigo === "string"
+                    ? datos.codigo
+                    : "RECHAZADA",
+            error:
+                datos.error ||
+                datos.mensaje ||
+                "El servidor ha rechazado la operación"
+        };
+    }
+
+
+    return {
+        ok: true,
+        accion: datos.accion,
+        fecha: datos.fecha,
+        vehiculo_id: datos.vehiculo_id,
+        estado: datos.estado,
+        confirmada: datos.confirmada === true,
+        repetida: datos.repetida === true,
+        confirmada_en: datos.confirmada_en,
+        confirmada_por: datos.confirmada_por,
+        ruta_id: datos.ruta_id,
+        hora_salida: datos.hora_salida,
+        paradas_hash: datos.paradas_hash,
+        paradas_total: datos.paradas_total,
+        desconfirmada: datos.desconfirmada === true,
+        desconfirmada_en: datos.desconfirmada_en,
+        desconfirmada_por: datos.desconfirmada_por,
+        motivo: datos.motivo,
+        evento_id:
+            typeof datos.evento_id === "string"
+                ? datos.evento_id
+                : "",
+        ciclo:
+            Number.isFinite(Number(datos.ciclo))
+                ? Number(datos.ciclo)
+                : 0,
+        confirmacion_id_ref:
+            typeof datos.confirmacion_id_ref === "string"
+                ? datos.confirmacion_id_ref
+                : "",
+        evento_registrado: datos.evento_registrado === true,
+        materializado: datos.materializado === true
+    };
+}
+
+
+/*
+ * B6.1 · consulta GET de solo lectura (confirmaciones, historial,
+ * consistencia). Devuelve { ok:true, datos } o { ok:false, error }.
+ */
+async function consultarConfirmacionesPlanificacion(url, tiempoMaximo) {
+
+    const controladorTimeout =
+        typeof AbortController === "function"
+            ? new AbortController()
+            : null;
+
+
+    let temporizadorTimeout =
+        null;
+
+
+    if (controladorTimeout) {
+
+        temporizadorTimeout = window.setTimeout(
+            function() {
+                controladorTimeout.abort();
+            },
+            tiempoMaximo
+        );
+    }
+
+
+    let respuesta = null;
+
+
+    try {
+
+        respuesta = await fetch(
+            url,
+            {
+                signal:
+                    controladorTimeout
+                        ? controladorTimeout.signal
+                        : undefined
+            }
+        );
+
+    } catch (error) {
+
+        const haExpirado =
+            !!controladorTimeout &&
+            !!error &&
+            (
+                error.name === "AbortError" ||
+                error.code === 20
+            );
+
+
+        return {
+            ok: false,
+            error: haExpirado
+                ? "Tiempo de espera agotado consultando el servidor"
+                : "No se ha podido conectar con el servidor"
+        };
+
+    } finally {
+
+        if (temporizadorTimeout !== null) {
+
+            window.clearTimeout(temporizadorTimeout);
+        }
+    }
+
+
+    if (respuesta.status !== 200) {
+
+        return {
+            ok: false,
+            error: `HTTP ${respuesta.status}`
+        };
+    }
+
+
+    let datos = null;
+
+
+    try {
+
+        datos = await respuesta.json();
+
+    } catch (error) {
+
+        return {
+            ok: false,
+            error: "Respuesta no válida del servidor"
+        };
+    }
+
+
+    return {
+        ok: true,
+        datos: datos
+    };
 }
 
 
@@ -1602,6 +1966,479 @@ const API = {
             vehiculo_id: datos.vehiculo_id,
             eliminadas: datos.eliminadas
         };
+    },
+
+
+    /* =========================================================
+       CONFIRMACIONES DE PLANIFICACIÓN · BLOQUE B2
+       ---------------------------------------------------------
+       Contrato del backend (B1):
+
+         GET  ?accion=confirmaciones
+              → { ok:true, fecha:"YYYY-MM-DD", datos:[...] }
+
+         POST { accion:"confirmar_planificacion", token, fecha,
+                vehiculo_id, ruta_id, horaSalida, paradas[],
+                paradas_hash, usuario? }
+
+         POST { accion:"desconfirmar_planificacion", token,
+                fecha, vehiculo_id, desconfirmar:true,
+                motivo?, usuario? }
+
+       Ninguno de estos métodos lanza excepciones: cualquier
+       fallo se devuelve como { ok:false }.
+
+       La consulta GET se puede reintentar sin riesgo. Los POST
+       no se reintentan automáticamente: una respuesta perdida
+       deja el resultado en estado desconocido.
+    ========================================================= */
+
+    obtenerTokenConfirmacion() {
+
+        return obtenerTokenConfirmacionCliente();
+    },
+
+
+    /*
+     * B6.1 · B2/B6.1 · `opciones` puede ser la fecha ("YYYY-MM-DD")
+     * o `{ fecha }`. Sin fecha se mantiene el comportamiento de B1
+     * (la fecha del servidor).
+     */
+    async obtenerConfirmaciones(opciones) {
+
+        if (CONFIG.modo === "mock") {
+
+            return {
+                ok: true,
+                mock: true,
+                fecha: null,
+                confirmaciones: []
+            };
+        }
+
+
+        const fechaSolicitada =
+            typeof opciones === "string"
+                ? opciones.trim()
+                : (
+                    opciones &&
+                    typeof opciones.fecha === "string"
+                        ? opciones.fecha.trim()
+                        : ""
+                );
+
+
+        const controladorTimeout =
+            typeof AbortController === "function"
+                ? new AbortController()
+                : null;
+
+
+        let temporizadorTimeout = null;
+
+
+        if (controladorTimeout) {
+
+            temporizadorTimeout = window.setTimeout(
+                function() {
+                    controladorTimeout.abort();
+                },
+                TIMEOUT_CONFIRMACIONES_PLANIFICACION_MS
+            );
+        }
+
+
+        let respuesta = null;
+
+
+        try {
+
+            respuesta = await fetch(
+                CONFIG.api.url +
+                    "?accion=confirmaciones" +
+                    (
+                        fechaSolicitada !== ""
+                            ? "&fecha=" + encodeURIComponent(fechaSolicitada)
+                            : ""
+                    ),
+                {
+                    signal:
+                        controladorTimeout
+                            ? controladorTimeout.signal
+                            : undefined
+                }
+            );
+
+        } catch (error) {
+
+            const haExpirado =
+                !!controladorTimeout &&
+                !!error &&
+                (
+                    error.name === "AbortError" ||
+                    error.code === 20
+                );
+
+
+            return {
+                ok: false,
+                confirmaciones: [],
+                error: haExpirado
+                    ? "Tiempo de espera agotado consultando las confirmaciones"
+                    : "No se ha podido conectar con el servidor"
+            };
+
+        } finally {
+
+            if (temporizadorTimeout !== null) {
+
+                window.clearTimeout(temporizadorTimeout);
+            }
+        }
+
+
+        if (respuesta.status !== 200) {
+
+            return {
+                ok: false,
+                confirmaciones: [],
+                error: `HTTP ${respuesta.status}`
+            };
+        }
+
+
+        let datos = null;
+
+
+        try {
+
+            datos = await respuesta.json();
+
+        } catch (error) {
+
+            return {
+                ok: false,
+                confirmaciones: [],
+                error: "Respuesta no válida del servidor"
+            };
+        }
+
+
+        if (
+            !datos ||
+            datos.ok !== true ||
+            !Array.isArray(datos.datos)
+        ) {
+
+            return {
+                ok: false,
+                confirmaciones: [],
+                error:
+                    (datos && (datos.error || datos.mensaje)) ||
+                    "El servidor no ha devuelto las confirmaciones"
+            };
+        }
+
+
+        return {
+            ok: true,
+            fecha:
+                typeof datos.fecha === "string"
+                    ? datos.fecha
+                    : null,
+            confirmaciones: datos.datos.slice()
+        };
+    },
+
+
+    /*
+     * B6.1 · historial completo (solo lectura).
+     * filtros: { fecha, vehiculoId, desde, limite }.
+     */
+    async obtenerHistorialConfirmaciones(filtros) {
+
+        const config =
+            filtros && typeof filtros === "object"
+                ? filtros
+                : {};
+
+
+        if (CONFIG.modo === "mock") {
+
+            return {
+                ok: true,
+                mock: true,
+                fecha: null,
+                total: 0,
+                devueltos: 0,
+                hayMas: false,
+                siguiente: null,
+                eventos: []
+            };
+        }
+
+
+        const parametros = [];
+
+
+        const fecha =
+            typeof config.fecha === "string"
+                ? config.fecha.trim()
+                : "";
+
+        const vehiculoId =
+            typeof config.vehiculoId === "string"
+                ? config.vehiculoId.trim()
+                : (
+                    typeof config.vehiculo_id === "string"
+                        ? config.vehiculo_id.trim()
+                        : ""
+                );
+
+
+        if (fecha !== "") {
+            parametros.push("fecha=" + encodeURIComponent(fecha));
+        }
+
+
+        if (vehiculoId !== "") {
+            parametros.push("vehiculo_id=" + encodeURIComponent(vehiculoId));
+        }
+
+
+        if (config.desde !== undefined && config.desde !== null && config.desde !== "") {
+            parametros.push("desde=" + encodeURIComponent(String(config.desde)));
+        }
+
+
+        if (config.limite !== undefined && config.limite !== null && config.limite !== "") {
+            parametros.push("limite=" + encodeURIComponent(String(config.limite)));
+        }
+
+
+        const consulta =
+            await consultarConfirmacionesPlanificacion(
+                CONFIG.api.url +
+                    "?accion=historial" +
+                    (
+                        parametros.length > 0
+                            ? "&" + parametros.join("&")
+                            : ""
+                    ),
+                TIMEOUT_CONFIRMACIONES_PLANIFICACION_MS
+            );
+
+
+        if (!consulta.ok) {
+
+            return {
+                ok: false,
+                fecha: null,
+                total: 0,
+                devueltos: 0,
+                hayMas: false,
+                siguiente: null,
+                eventos: [],
+                error: consulta.error
+            };
+        }
+
+
+        const datos =
+            consulta.datos;
+
+
+        if (
+            !datos ||
+            datos.ok !== true ||
+            !Array.isArray(datos.eventos)
+        ) {
+
+            return {
+                ok: false,
+                fecha: null,
+                total: 0,
+                devueltos: 0,
+                hayMas: false,
+                siguiente: null,
+                eventos: [],
+                error:
+                    (datos && (datos.error || datos.mensaje)) ||
+                    "El servidor no ha devuelto el historial"
+            };
+        }
+
+
+        return {
+            ok: true,
+            fecha:
+                typeof datos.fecha === "string"
+                    ? datos.fecha
+                    : null,
+            total:
+                Number.isFinite(Number(datos.total))
+                    ? Number(datos.total)
+                    : datos.eventos.length,
+            devueltos:
+                Number.isFinite(Number(datos.devueltos))
+                    ? Number(datos.devueltos)
+                    : datos.eventos.length,
+            hayMas: datos.hay_mas === true,
+            siguiente:
+                datos.siguiente && typeof datos.siguiente === "object"
+                    ? datos.siguiente
+                    : null,
+            eventos: datos.eventos.slice()
+        };
+    },
+
+
+    /*
+     * B6.1 · informe de consistencia (solo lectura).
+     */
+    async obtenerConsistenciaConfirmaciones(fecha) {
+
+        if (CONFIG.modo === "mock") {
+
+            return {
+                ok: true,
+                mock: true,
+                totales: {},
+                duplicados: [],
+                desajustes: [],
+                huerfanos: [],
+                referencias: [],
+                ciclos: []
+            };
+        }
+
+
+        const fechaSolicitada =
+            typeof fecha === "string"
+                ? fecha.trim()
+                : (
+                    fecha && typeof fecha.fecha === "string"
+                        ? fecha.fecha.trim()
+                        : ""
+                );
+
+
+        const consulta =
+            await consultarConfirmacionesPlanificacion(
+                CONFIG.api.url +
+                    "?accion=consistencia" +
+                    (
+                        fechaSolicitada !== ""
+                            ? "&fecha=" + encodeURIComponent(fechaSolicitada)
+                            : ""
+                    ),
+                TIMEOUT_CONFIRMACIONES_PLANIFICACION_MS
+            );
+
+
+        if (!consulta.ok) {
+
+            return {
+                ok: false,
+                totales: {},
+                duplicados: [],
+                desajustes: [],
+                huerfanos: [],
+                referencias: [],
+                ciclos: [],
+                error: consulta.error
+            };
+        }
+
+
+        const datos =
+            consulta.datos;
+
+
+        if (!datos || datos.ok !== true) {
+
+            return {
+                ok: false,
+                totales: {},
+                duplicados: [],
+                desajustes: [],
+                huerfanos: [],
+                referencias: [],
+                ciclos: [],
+                error:
+                    (datos && (datos.error || datos.mensaje)) ||
+                    "El servidor no ha devuelto el informe de consistencia"
+            };
+        }
+
+
+        return {
+            ok: true,
+            fecha:
+                typeof datos.fecha === "string"
+                    ? datos.fecha
+                    : null,
+            totales: datos.totales || {},
+            duplicados: Array.isArray(datos.duplicados) ? datos.duplicados : [],
+            desajustes: Array.isArray(datos.desajustes) ? datos.desajustes : [],
+            huerfanos: Array.isArray(datos.huerfanos) ? datos.huerfanos : [],
+            referencias: Array.isArray(datos.referencias) ? datos.referencias : [],
+            ciclos: Array.isArray(datos.ciclos) ? datos.ciclos : []
+        };
+    },
+
+
+    async confirmarPlanificacion(payload) {
+
+        if (CONFIG.modo === "mock") {
+
+            return {
+                ok: false,
+                codigo: "MOCK",
+                error: "Confirmación no disponible en modo mock"
+            };
+        }
+
+
+        return enviarAccionConfirmacionPlanificacion(
+
+            Object.assign(
+                {},
+                payload,
+                {
+                    accion: "confirmar_planificacion"
+                }
+            ),
+
+            TIMEOUT_CONFIRMAR_PLANIFICACION_MS
+        );
+    },
+
+
+    async desconfirmarPlanificacion(payload) {
+
+        if (CONFIG.modo === "mock") {
+
+            return {
+                ok: false,
+                codigo: "MOCK",
+                error: "Desconfirmación no disponible en modo mock"
+            };
+        }
+
+
+        return enviarAccionConfirmacionPlanificacion(
+
+            Object.assign(
+                {},
+                payload,
+                {
+                    accion: "desconfirmar_planificacion"
+                }
+            ),
+
+            TIMEOUT_DESCONFIRMAR_PLANIFICACION_MS
+        );
     }
 
 };
