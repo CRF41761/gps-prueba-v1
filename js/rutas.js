@@ -9,7 +9,24 @@
 
 let planificacionDia = {};
 let vehiculoPlanSeleccionado = null;
+/* A-1.3a · controladores OSRM por vehículo. */
+let controladoresCalculoOSRM = {};
+
 let versionesRecalculoPlanificacion = {};
+
+/* Evita lanzar dos recálculos conjuntos simultáneos. */
+let recalculoPlanificacionTodosEnCurso = false;
+
+/* A-1.3c · identidad y cancelación del lote global. */
+let idRecalculoTodos = 0;
+let cancelacionRecalculoTodosId = 0;
+let controladorLoteActual = null;
+
+/* Evita lanzar dos optimizaciones de ruta simultáneas. */
+let optimizacionRutaEnCurso = null;
+
+/* Evita lanzar dos consultas de alternativas de trazado simultáneas. */
+let alternativasRutaEnCurso = null;
 
 
 /*
@@ -34,6 +51,208 @@ function versionVigente(
     ] === versionLocal;
 }
 
+/*
+ * A-1.3a · controlador del cálculo de un vehículo.
+ * Se crea antes de abortar el anterior y solo el vigente
+ * puede borrar su entrada del mapa.
+ */
+function registrarControladorCalculoOSRM(vehiculoId) {
+    const clave = String(vehiculoId);
+    const anterior = controladoresCalculoOSRM[clave] || null;
+    const controlador =
+        typeof AbortController === "function"
+            ? new AbortController()
+            : null;
+
+    controladoresCalculoOSRM[clave] = controlador;
+
+    if (anterior && anterior !== controlador) {
+        try {
+            anterior.abort();
+        } catch (error) {
+            /* un aborto ya consumido no impide el cálculo nuevo */
+        }
+    }
+
+    return controlador;
+}
+
+
+/*
+ * Solo borra la entrada si sigue siendo su propio controlador.
+ * El finally de un cálculo antiguo no puede eliminar el nuevo.
+ */
+function liberarControladorCalculoOSRM(vehiculoId, controlador) {
+    const clave = String(vehiculoId);
+
+    if (controladoresCalculoOSRM[clave] !== controlador) {
+        return false;
+    }
+
+    delete controladoresCalculoOSRM[clave];
+
+    return true;
+}
+
+
+function cancelarCalculoOSRM(vehiculoId) {
+    const clave = String(vehiculoId);
+    const controlador = controladoresCalculoOSRM[clave] || null;
+
+    if (!controlador) {
+        return false;
+    }
+
+    delete controladoresCalculoOSRM[clave];
+
+    try {
+        controlador.abort();
+    } catch (error) {
+        return false;
+    }
+
+    return true;
+}
+
+
+/*
+ * A-1.3b · cancela todos los cálculos OSRM en vuelo. Solo se
+ * usa cuando cambia el conjunto de planes (reconstrucción del
+ * día): no distingue vehículos porque todos quedan obsoletos.
+ */
+function cancelarTodosLosCalculosOSRM() {
+    const claves = Object.keys(controladoresCalculoOSRM);
+    let cancelados = 0;
+
+    claves.forEach(function(vehiculoId) {
+        if (cancelarCalculoOSRM(vehiculoId)) {
+            cancelados += 1;
+        }
+    });
+
+    return cancelados;
+}
+
+
+/*
+ * A-1.3c · cancela solo el controlador que el lote registró, y solo
+ * si sigue siendo exactamente el mismo. Si otro cálculo lo sustituyó,
+ * no se toca: el cálculo individual debe continuar.
+ */
+function cancelarControladorCalculoOSRMDeLote(
+    vehiculoId,
+    controlador,
+    loteId
+) {
+
+    const clave = String(vehiculoId);
+    const actual = controladorLoteActual;
+
+
+    if (!controlador || !actual) {
+        return false;
+    }
+
+
+    if (
+        actual.loteId !== loteId ||
+        actual.controlador !== controlador
+    ) {
+        return false;
+    }
+
+
+    if (controladoresCalculoOSRM[clave] !== controlador) {
+        return false;
+    }
+
+
+    delete controladoresCalculoOSRM[clave];
+
+
+    try {
+        controlador.abort();
+    } catch (error) {
+        return false;
+    }
+
+
+    return true;
+}
+
+
+function solicitarCancelacionRecalculoTodos() {
+
+    if (!recalculoPlanificacionTodosEnCurso) {
+        return false;
+    }
+
+
+    const loteId =
+        idRecalculoTodos;
+
+
+    cancelacionRecalculoTodosId =
+        loteId;
+
+
+    const actual =
+        controladorLoteActual;
+
+
+    if (
+        actual &&
+        actual.loteId === loteId
+    ) {
+
+        cancelarControladorCalculoOSRMDeLote(
+            actual.vehiculoId,
+            actual.controlador,
+            loteId
+        );
+    }
+
+
+    return true;
+}
+
+
+function estaRecalculoTodosEnCurso() {
+
+    return recalculoPlanificacionTodosEnCurso === true;
+}
+
+
+if (typeof window !== "undefined") {
+    window.cancelarControladorCalculoOSRMDeLote =
+        cancelarControladorCalculoOSRMDeLote;
+    window.solicitarCancelacionRecalculoTodos =
+        solicitarCancelacionRecalculoTodos;
+    window.estaRecalculoTodosEnCurso =
+        estaRecalculoTodosEnCurso;
+}
+
+if (typeof globalThis !== "undefined") {
+    globalThis.cancelarControladorCalculoOSRMDeLote =
+        cancelarControladorCalculoOSRMDeLote;
+    globalThis.solicitarCancelacionRecalculoTodos =
+        solicitarCancelacionRecalculoTodos;
+    globalThis.estaRecalculoTodosEnCurso =
+        estaRecalculoTodosEnCurso;
+}
+
+
+function esCancelacionOSRM(error) {
+    return !!(
+        error &&
+        (
+            error.codigo === "OSRM_CANCELADO" ||
+            error.cancelado === true ||
+            error.name === "AbortError"
+        )
+    );
+}
+
 /* Filtros de avisos */
 let filtroAvisosTexto = "";
 let filtroAvisosEstado = "PENDIENTE";
@@ -45,6 +264,114 @@ let filtroAvisosEstado = "PENDIENTE";
    La aplicación carga y normaliza los datos en app.js dentro
    de window.DATOS_MOCK.
 ============================================================ */
+
+/*
+ * app.js normaliza /todo en una estructura propia y no conserva
+ * confirmaciones_ok. Se guarda el indicador crudo de la respuesta
+ * antes de esa normalización para que el bloqueo fail-closed no
+ * dependa de un campo que se pierde en el camino.
+ */
+(function conservarConfirmacionesOk() {
+
+    if (typeof window === "undefined" || !window) {
+        return;
+    }
+
+
+    window.CRF_CONFIRMACIONES_OK = false;
+    window.CRF_CONFIRMACIONES_OK_RECIBIDO = false;
+
+
+    const api =
+        typeof API !== "undefined" && API
+            ? API
+            : window.API;
+
+
+    if (
+        !api ||
+        typeof api.obtenerDatos !== "function"
+    ) {
+        return;
+    }
+
+
+    const obtenerDatosOriginal =
+        api.obtenerDatos;
+
+
+    if (obtenerDatosOriginal.__crfA6 === true) {
+        return;
+    }
+
+
+    const indicadorConfirmaciones = function(datos) {
+
+        if (
+            datos &&
+            typeof datos.confirmaciones_ok === "boolean"
+        ) {
+            return datos.confirmaciones_ok;
+        }
+
+
+        /* En modo mock no hay backend de confirmaciones. */
+        return !!(
+            typeof CONFIG !== "undefined" &&
+            CONFIG &&
+            CONFIG.modo === "mock"
+        );
+    };
+
+
+    const obtenerDatosEnvuelto = function() {
+
+        /*
+         * Cada carga empieza sin confianza. Si la petición falla o
+         * se rechaza, el indicador no puede conservar un true de la
+         * carga anterior.
+         */
+        window.CRF_CONFIRMACIONES_OK = false;
+        window.CRF_CONFIRMACIONES_OK_RECIBIDO = false;
+
+
+        const resultado =
+            obtenerDatosOriginal.apply(this, arguments);
+
+
+        if (
+            resultado &&
+            typeof resultado.then === "function"
+        ) {
+
+            return resultado.then(function(datos) {
+
+                window.CRF_CONFIRMACIONES_OK =
+                    indicadorConfirmaciones(datos);
+
+                window.CRF_CONFIRMACIONES_OK_RECIBIDO = true;
+
+                return datos;
+            });
+        }
+
+
+        window.CRF_CONFIRMACIONES_OK =
+            indicadorConfirmaciones(resultado);
+
+        window.CRF_CONFIRMACIONES_OK_RECIBIDO = true;
+
+
+        return resultado;
+    };
+
+
+    obtenerDatosEnvuelto.__crfA6 = true;
+
+    api.obtenerDatos =
+        obtenerDatosEnvuelto;
+})();
+
 
 function obtenerDatosAplicacion() {
     return (
@@ -259,23 +586,78 @@ function avisoEstaPlanificadoEnFechaSeleccionada(avisoId) {
 
 
 /**
- * Devuelve únicamente los avisos pendientes.
+ * Estado efectivo de un aviso para la fecha seleccionada.
  *
- * FASE AVISOS · F3: además excluye los avisos que ya están
- * incorporados a una parada de la planificación de la fecha
- * seleccionada, aunque su estado en la hoja AVISOS siga siendo
- * PENDIENTE. Los avisos planificados solo en otras fechas no
- * se excluyen.
+ * La planificación es la referencia de asignación: un aviso que
+ * figura en un plan válido de la fecha seleccionada se clasifica
+ * como ASIGNADO aunque su estado persistido siga siendo
+ * PENDIENTE. RECOGIDO siempre prevalece. No modifica el aviso.
+ */
+function obtenerEstadoEfectivoAviso(aviso) {
+
+    const estado =
+        normalizarEstado(
+            aviso && aviso.estado
+        );
+
+
+    if (estado === "RECOGIDO") {
+        return "RECOGIDO";
+    }
+
+
+    const idAviso =
+        obtenerIdAviso(
+            aviso
+        );
+
+
+    if (
+        idAviso === null ||
+        idAviso === undefined
+    ) {
+        return estado;
+    }
+
+
+    return avisoEstaPlanificadoEnFechaSeleccionada(
+        idAviso
+    )
+        ? "ASIGNADO"
+        : estado;
+}
+
+
+/**
+ * Devuelve los avisos cuyo estado efectivo es PENDIENTE.
+ *
+ * Un aviso incluido en un plan válido de la fecha seleccionada
+ * se clasifica como ASIGNADO y no aparece en esta lista. La
+ * exclusión anti-duplicado del menú de añadir paradas sigue en
+ * obtenerAvisosDisponiblesParaPlan().
  */
 function obtenerAvisosPendientes() {
 
     return obtenerTodosAvisos()
         .filter(
             aviso =>
-                normalizarEstado(
-                    aviso.estado
+                obtenerEstadoEfectivoAviso(
+                    aviso
                 ) === "PENDIENTE"
-        )
+        );
+}
+
+
+/**
+ * CORRECCIÓN FILTRO · PENDIENTES: avisos disponibles para una
+ * NUEVA parada de la planificación (menú «Añadir» de una
+ * parada). Mantiene la exclusión de los avisos ya incorporados
+ * a la planificación de la fecha seleccionada para no duplicar
+ * paradas del mismo aviso.
+ */
+function obtenerAvisosDisponiblesParaPlan() {
+
+    return obtenerAvisosPendientes()
         .filter(
             aviso =>
                 !avisoEstaPlanificadoEnFechaSeleccionada(
@@ -539,8 +921,8 @@ function obtenerAvisosFiltrados() {
             ) {
 
                 const estado =
-                    normalizarEstado(
-                        aviso.estado
+                    obtenerEstadoEfectivoAviso(
+                        aviso
                     );
 
                 if (
@@ -553,19 +935,13 @@ function obtenerAvisosFiltrados() {
                 }
             }
 
+
             /*
-             * FASE AVISOS · F3: con el filtro PENDIENTE no se
-             * muestran avisos ya incorporados a la planificación
-             * de la fecha seleccionada. El filtro no cambia.
+             * El estado efectivo ya incorpora la pertenencia al
+             * plan válido de la fecha seleccionada. La exclusión
+             * anti-duplicado sigue reservada al menú de añadir
+             * paradas (obtenerAvisosDisponiblesParaPlan).
              */
-            if (
-                normalizarEstado(filtroAvisosEstado) === "PENDIENTE" &&
-                avisoEstaPlanificadoEnFechaSeleccionada(
-                    obtenerIdAviso(aviso)
-                )
-            ) {
-                return false;
-            }
 
             /* --------------------------------------------
                Filtro de texto
@@ -940,8 +1316,8 @@ function crearFilaAvisoPendiente(
         );
 
     const estado =
-        normalizarEstado(
-            aviso.estado
+        obtenerEstadoEfectivoAviso(
+            aviso
         ) ||
         "PENDIENTE";
 
@@ -950,7 +1326,16 @@ function crearFilaAvisoPendiente(
             aviso
         );
 
+    const vehiculoEnPlan =
+        idAviso !== null &&
+        idAviso !== undefined
+            ? encontrarVehiculoConAvisoEnFechaSeleccionada(
+                idAviso
+            )
+            : null;
+
     const vehiculoAsignado =
+        vehiculoEnPlan ||
         aviso.vehiculo_id ||
         aviso.vehiculo ||
         aviso.id_vehiculo ||
@@ -1871,7 +2256,18 @@ function quitarAvisoDePlanSinPerderAviso(
 
 
     if (!plan) {
-        return;
+        return false;
+    }
+
+
+    if (
+        bloquearModificacionPlan(
+            plan,
+            "quitar_aviso"
+        )
+    ) {
+
+        return false;
     }
 
 
@@ -2049,6 +2445,25 @@ async function incorporarAvisoAPlan(vehiculoId, avisoId) {
 
     const planDestino =
         planificacionDia[idDestino];
+
+
+    /*
+     * B4 · una ruta confirmada no admite altas, ni como destino
+     * ni como origen de un traslado.
+     */
+    if (
+        bloquearModificacionPlan(
+            planDestino,
+            "incorporar_aviso"
+        )
+    ) {
+
+        return {
+            ok: false,
+            motivo: "BLOQUEO_CONFIRMADA",
+            error: motivoBloqueoModificacionPlan(planDestino)
+        };
+    }
 
     if (!planDestino) {
 
@@ -3070,7 +3485,16 @@ function crearPlanVehiculo(
          * se reconstruyó desde avisos ASIGNADO/RECOGIDO.
          */
         tienePlanGuardado:
-            false
+            false,
+
+        /*
+         * BLOQUE B2 · estado de confirmación del plan para su
+         * fecha (nunca de otro día). Lo rellena
+         * cargarConfirmacionesPlanificacion(); hasta entonces el
+         * plan está SIN_CONFIRMAR.
+         */
+        confirmacion:
+            null
     };
 }
 
@@ -4099,6 +4523,16 @@ function confirmarParadasPersistidasEnPlan(
     }
 
 
+    /*
+     * B4 · una ruta confirmada no recibe escrituras derivadas de
+     * respuestas de guardado (ni siquiera las de éxito).
+     */
+    if (planConContenidoBloqueado(plan)) {
+
+        return;
+    }
+
+
     const clavesPersistidas =
         new Set();
 
@@ -4203,6 +4637,13 @@ function cargarPlanificacionDesdeDatos() {
      * que se van a descartar. Se invalida su versión para que
      * una respuesta tardía no escriba en el día nuevo.
      */
+    /*
+     * A-1.3b · el día completo se reconstruye: se abortan las
+     * peticiones OSRM en vuelo antes de invalidar sus versiones.
+     */
+    cancelarTodosLosCalculosOSRM();
+
+
     invalidarVersionesCalculoPlanificacion();
 
 
@@ -4692,6 +5133,15 @@ function cargarPlanificacionDesdeDatos() {
     procesarAsignacionesAvisoPendientes("carga");
 
 
+    /*
+     * BLOQUE B2 · estado de confirmación por vehículo y fecha.
+     * Si no hay confirmaciones los planes quedan SIN_CONFIRMAR;
+     * si la lectura falla quedan SIN_VERIFICAR. La carga nunca
+     * se interrumpe por este motivo.
+     */
+    cargarConfirmacionesPlanificacion();
+
+
     Object.values(
         planificacionDia
     ).forEach(
@@ -4716,6 +5166,2407 @@ function cargarPlanificacionDesdeDatos() {
 
         dibujarAvisos();
     }
+}
+
+
+/* ============================================================
+   BLOQUE B2 · CONFIRMACIONES DE PLANIFICACIÓN
+   ------------------------------------------------------------
+   Modelo por plan (plan.confirmacion):
+
+     estado: "SIN_CONFIRMAR" | "CONFIRMADA" | "INVALIDA" | "SIN_VERIFICAR"
+     fecha, vehiculoId
+     confirmadaEn, confirmadaPor
+     rutaId, horaSalida, paradasHash, paradasTotal
+     desconfirmadaEn, desconfirmadaPor, motivo
+     hashActual: null       (B3)
+     hashVerificado: false  (B3 compara el hash con el contenido)
+     datos: fila original devuelta por el backend
+
+   Reglas de este bloque:
+   - la confirmación se asocia por FECHA y VEHÍCULO: una fila de
+     otra fecha no se aplica nunca (D-8);
+   - sin confirmaciones los planes quedan SIN_CONFIRMAR; si la
+     lectura falla quedan SIN_VERIFICAR (bloqueados) y la carga
+     sigue con normalidad;
+   - aquí NO se bloquea la edición, no se valida nada y no se
+     calcula el hash del contenido: eso son bloques posteriores.
+============================================================ */
+
+const ESTADO_CONFIRMACION_SIN_CONFIRMAR = "SIN_CONFIRMAR";
+
+const ESTADO_CONFIRMACION_CONFIRMADA = "CONFIRMADA";
+
+const ESTADO_CONFIRMACION_INVALIDA = "INVALIDA";
+
+const ESTADO_CONFIRMACION_SIN_VERIFICAR = "SIN_VERIFICAR";
+
+
+let estadoCargaConfirmaciones = {
+    comprobado: false,
+    ok: false,
+    fecha: null,
+    error: "",
+    total: 0
+};
+
+
+function textoConfirmacionPlan(valor) {
+
+    if (
+        valor === null ||
+        valor === undefined
+    ) {
+
+        return "";
+    }
+
+
+    return String(valor).trim();
+}
+
+
+function normalizarFechaConfirmacionPlan(valor) {
+
+    const texto =
+        textoConfirmacionPlan(valor);
+
+
+    return /^\d{4}-\d{2}-\d{2}$/.test(texto)
+        ? texto
+        : "";
+}
+
+
+/*
+ * Normaliza una fila de confirmación recibida del backend.
+ * Devuelve null si no se puede identificar por fecha y vehículo:
+ * una fila sin clave no se aplica a ningún plan.
+ */
+function normalizarConfirmacionRecibida(fila) {
+
+    if (
+        !fila ||
+        typeof fila !== "object" ||
+        Array.isArray(fila)
+    ) {
+
+        return null;
+    }
+
+
+    const fecha =
+        normalizarFechaConfirmacionPlan(fila.fecha);
+
+    const vehiculoId =
+        textoConfirmacionPlan(fila.vehiculo_id);
+
+
+    if (
+        fecha === "" ||
+        vehiculoId === ""
+    ) {
+
+        return null;
+    }
+
+
+    const estadoTexto =
+        textoConfirmacionPlan(fila.estado).toUpperCase();
+
+    const estado =
+        estadoTexto === "SI" || estadoTexto === "NO"
+            ? estadoTexto
+            : "";
+
+
+    const total =
+        Number(fila.paradas_total);
+
+
+    return {
+
+        fecha:
+            fecha,
+
+        vehiculoId:
+            vehiculoId,
+
+        estado:
+            estado,
+
+        confirmadaEn:
+            textoConfirmacionPlan(fila.confirmada_en),
+
+        confirmadaPor:
+            textoConfirmacionPlan(fila.confirmada_por),
+
+        rutaId:
+            textoConfirmacionPlan(fila.ruta_id),
+
+        horaSalida:
+            textoConfirmacionPlan(fila.hora_salida),
+
+        paradasHash:
+            textoConfirmacionPlan(fila.paradas_hash),
+
+        paradasTotal:
+            Number.isFinite(total) ? total : 0,
+
+        desconfirmadaEn:
+            textoConfirmacionPlan(fila.desconfirmada_en),
+
+        desconfirmadaPor:
+            textoConfirmacionPlan(fila.desconfirmada_por),
+
+        motivo:
+            textoConfirmacionPlan(fila.motivo),
+
+        eventoId:
+            textoConfirmacionPlan(fila.evento_id),
+
+        ciclo:
+            Number.isFinite(Number(fila.ciclo))
+                ? Number(fila.ciclo)
+                : 0,
+
+        confirmacionIdRef:
+            textoConfirmacionPlan(fila.confirmacion_id_ref),
+
+        origenEstado:
+            textoConfirmacionPlan(fila.origen_estado),
+
+        duplicados:
+            fila.duplicados === true,
+
+        datos:
+            Object.assign({}, fila)
+    };
+}
+
+
+/*
+ * B6.1 · POLÍTICA ÚNICA DE SELECCIÓN (idéntica al backend).
+ *
+ * - Si la fila viene del historial (ciclo > 0), manda el ciclo
+ *   mayor y, dentro del ciclo, el último estado (DESCONFIRMA
+ *   después de CONFIRMA).
+ * - Sin historial (filas anteriores a B6.1), manda el momento más
+ *   reciente de confirmación o desconfirmación y, en empate, la
+ *   última fila recibida.
+ *
+ * Backend y cliente aplican la misma regla: nunca interpretan
+ * estados distintos del mismo registro.
+ */
+function seleccionarConfirmacionVigente(filas, fecha, vehiculoId) {
+
+    const fechaBuscada =
+        normalizarFechaConfirmacionPlan(fecha);
+
+
+    const vehiculoBuscado =
+        vehiculoId === undefined || vehiculoId === null
+            ? ""
+            : String(vehiculoId);
+
+
+    const candidatas = [];
+
+
+    (
+        Array.isArray(filas) ? filas : []
+    ).forEach(
+        function(fila) {
+
+            const confirmacion =
+                normalizarConfirmacionRecibida(
+                    fila
+                );
+
+
+            if (!confirmacion) {
+                return;
+            }
+
+
+            if (
+                fechaBuscada !== "" &&
+                confirmacion.fecha !== fechaBuscada
+            ) {
+                return;
+            }
+
+
+            if (
+                vehiculoBuscado !== "" &&
+                confirmacion.vehiculoId !== vehiculoBuscado
+            ) {
+                return;
+            }
+
+
+            candidatas.push(
+                confirmacion
+            );
+        }
+    );
+
+
+    if (candidatas.length === 0) {
+        return null;
+    }
+
+
+    const delHistorial =
+        candidatas.filter(
+            function(confirmacion) {
+                return confirmacion.ciclo > 0;
+            }
+        );
+
+
+    if (delHistorial.length > 0) {
+
+        let elegida =
+            delHistorial[0];
+
+
+        delHistorial.forEach(
+            function(confirmacion) {
+
+                const claveNueva =
+                    confirmacion.ciclo * 2 +
+                    (confirmacion.estado === "NO" ? 1 : 0);
+
+
+                const claveElegida =
+                    elegida.ciclo * 2 +
+                    (elegida.estado === "NO" ? 1 : 0);
+
+
+                if (claveNueva >= claveElegida) {
+                    elegida = confirmacion;
+                }
+            }
+        );
+
+
+        return elegida;
+    }
+
+
+    function momento(confirmacion) {
+
+        const confirmada =
+            confirmacion.confirmadaEn || "";
+
+        const desconfirmada =
+            confirmacion.desconfirmadaEn || "";
+
+
+        return confirmada > desconfirmada
+            ? confirmada
+            : desconfirmada;
+    }
+
+
+    let elegida =
+        candidatas[0];
+
+
+    let momentoElegido =
+        momento(elegida);
+
+
+    for (let i = 1; i < candidatas.length; i++) {
+
+        const actual = candidatas[i];
+
+        const momentoActual = momento(actual);
+
+
+        if (momentoActual >= momentoElegido) {
+
+            elegida = actual;
+
+            momentoElegido = momentoActual;
+        }
+    }
+
+
+    return elegida;
+}
+
+
+/*
+ * Construye plan.confirmacion a partir de la confirmación de SU
+ * fecha y vehículo (o de null si no hay ninguna).
+ *
+ * sina hash guardado, la confirmación no se puede certificar y
+ * queda como INVALIDA. La comparación del hash con el contenido
+ * actual exige `hashActual`, que rellenará B3.
+ */
+function construirConfirmacionPlan(plan, confirmacion, hashActual) {
+
+    const fechaPlan =
+        normalizarFechaConfirmacionPlan(
+            plan && plan.fecha
+        );
+
+
+    const vehiculoId =
+        textoConfirmacionPlan(
+            plan && plan.vehiculoId
+        );
+
+
+    const hash =
+        typeof hashActual === "string" && hashActual !== ""
+            ? hashActual
+            : null;
+
+
+    const base = {
+
+        estado:
+            ESTADO_CONFIRMACION_SIN_CONFIRMAR,
+
+        fecha:
+            fechaPlan,
+
+        vehiculoId:
+            vehiculoId,
+
+        confirmadaEn:
+            "",
+
+        confirmadaPor:
+            "",
+
+        rutaId:
+            "",
+
+        horaSalida:
+            "",
+
+        paradasHash:
+            "",
+
+        paradasTotal:
+            0,
+
+        desconfirmadaEn:
+            "",
+
+        desconfirmadaPor:
+            "",
+
+        motivo:
+            "",
+
+        /*
+         * B6.1 · trazabilidad del acontecimiento (ciclo y evento)
+         * y origen del estado (HISTORIAL / COMPATIBILIDAD).
+         */
+        eventoId:
+            "",
+
+        ciclo:
+            0,
+
+        confirmacionIdRef:
+            "",
+
+        origenEstado:
+            "",
+
+        duplicados:
+            false,
+
+        hashActual:
+            hash,
+
+        hashVerificado:
+            false,
+
+        datos:
+            null
+    };
+
+
+    if (!confirmacion) {
+
+        return base;
+    }
+
+
+    /*
+     * D-8 · la confirmación solo vale para su propia fecha y su
+     * propio vehículo: nunca se arrastra a otro día.
+     */
+    if (
+        confirmacion.fecha !== fechaPlan ||
+        confirmacion.vehiculoId !== vehiculoId
+    ) {
+
+        return base;
+    }
+
+
+    const conHistorico = {
+
+        estado:
+            ESTADO_CONFIRMACION_SIN_CONFIRMAR,
+
+        fecha:
+            confirmacion.fecha,
+
+        vehiculoId:
+            confirmacion.vehiculoId,
+
+        confirmadaEn:
+            confirmacion.confirmadaEn,
+
+        confirmadaPor:
+            confirmacion.confirmadaPor,
+
+        rutaId:
+            confirmacion.rutaId,
+
+        horaSalida:
+            confirmacion.horaSalida,
+
+        paradasHash:
+            confirmacion.paradasHash,
+
+        paradasTotal:
+            confirmacion.paradasTotal,
+
+        desconfirmadaEn:
+            confirmacion.desconfirmadaEn,
+
+        desconfirmadaPor:
+            confirmacion.desconfirmadaPor,
+
+        motivo:
+            confirmacion.motivo,
+
+        eventoId:
+            confirmacion.eventoId,
+
+        ciclo:
+            confirmacion.ciclo,
+
+        confirmacionIdRef:
+            confirmacion.confirmacionIdRef,
+
+        origenEstado:
+            confirmacion.origenEstado,
+
+        duplicados:
+            confirmacion.duplicados === true,
+
+        hashActual:
+            hash,
+
+        hashVerificado:
+            false,
+
+        datos:
+            confirmacion.datos
+    };
+
+
+    /*
+     * Sin confirmación activa (estado "NO", desconocido o vacío)
+     * el plan está SIN_CONFIRMAR, pero se conserva el histórico
+     * que haya devuelto el backend.
+     */
+    if (confirmacion.estado !== "SI") {
+
+        return conHistorico;
+    }
+
+
+    let estado =
+        ESTADO_CONFIRMACION_CONFIRMADA;
+
+
+    if (confirmacion.paradasHash === "") {
+
+        estado =
+            ESTADO_CONFIRMACION_INVALIDA;
+
+    } else if (
+        hash !== null &&
+        hash !== confirmacion.paradasHash
+    ) {
+
+        estado =
+            ESTADO_CONFIRMACION_INVALIDA;
+    }
+
+
+    conHistorico.estado = estado;
+
+    conHistorico.hashVerificado =
+        hash !== null &&
+        confirmacion.paradasHash !== "";
+
+
+    return conHistorico;
+}
+
+
+/*
+ * Aplica las confirmaciones a los planes por fecha y vehículo.
+ * `planes` permite pasar un mapa explícito (pruebas); por defecto
+ * se usa planificacionDia.
+ */
+function aplicarConfirmacionesAPlanificacion(
+    confirmaciones,
+    fecha,
+    planes
+) {
+
+    const destino =
+        planes && typeof planes === "object"
+            ? planes
+            : planificacionDia;
+
+
+    const fechaAplicacion =
+        normalizarFechaConfirmacionPlan(fecha) ||
+        normalizarFechaConfirmacionPlan(
+            fechaServidor
+        );
+
+
+    Object.keys(destino || {}).forEach(
+        vehiculoId => {
+
+            const plan =
+                destino[vehiculoId];
+
+
+            if (!plan) {
+                return;
+            }
+
+
+            const fechaPlan =
+                normalizarFechaConfirmacionPlan(
+                    plan.fecha
+                ) ||
+                fechaAplicacion;
+
+
+            const confirmacion =
+                seleccionarConfirmacionVigente(
+                    confirmaciones,
+                    fechaPlan,
+                    vehiculoId
+                );
+
+
+            /*
+             * B3 · La confirmación se compara con el hash real
+             * del contenido actual: si difiere queda INVALIDA.
+             */
+            plan.confirmacion =
+                construirConfirmacionPlan(
+                    plan,
+                    confirmacion,
+                    calcularHashParadasPlanificacion(
+                        plan.paradas
+                    )
+                );
+        }
+    );
+
+
+    return destino;
+}
+
+
+function obtenerConfirmacionesCargadas() {
+
+    const datos =
+        obtenerDatosAplicacion();
+
+
+    if (
+        Array.isArray(
+            datos.CONFIRMACIONES_PLANIFICACION
+        )
+    ) {
+
+        return datos.CONFIRMACIONES_PLANIFICACION;
+    }
+
+
+    if (Array.isArray(datos.confirmaciones)) {
+
+        return datos.confirmaciones;
+    }
+
+
+    return [];
+}
+
+
+/*
+ * Fallo de lectura de confirmaciones: ningún plan puede quedar
+ * editable por no saber si está confirmado. Se marca SIN_VERIFICAR
+ * y se bloquea cualquier modificación hasta una carga correcta.
+ */
+function marcarConfirmacionesSinVerificar(fecha, mensaje) {
+
+    const fechaNormalizada =
+        normalizarFechaConfirmacionPlan(fecha);
+
+
+    estadoCargaConfirmaciones = {
+        comprobado: true,
+        ok: false,
+        fecha:
+            fechaNormalizada !== ""
+                ? fechaNormalizada
+                : null,
+        error:
+            mensaje ||
+            "No se ha podido comprobar el estado de confirmación de las rutas.",
+        total: 0
+    };
+
+
+    Object.keys(
+        planificacionDia || {}
+    ).forEach(
+        vehiculoId => {
+
+            try {
+
+                const plan =
+                    planificacionDia[vehiculoId];
+
+
+                if (!plan) {
+                    return;
+                }
+
+
+                const base =
+                    construirConfirmacionPlan(
+                        plan,
+                        null,
+                        null
+                    );
+
+
+                base.estado =
+                    ESTADO_CONFIRMACION_SIN_VERIFICAR;
+
+
+                if (fechaNormalizada !== "") {
+                    base.fecha = fechaNormalizada;
+                }
+
+
+                plan.confirmacion = base;
+
+            } catch (errorPlan) {
+                /* solo rehidratación: nunca interrumpe la carga */
+            }
+        }
+    );
+}
+
+
+/*
+ * Rehidrata el estado de confirmación de la planificación cargada.
+ * No lanza excepciones y no impide la carga normal, pero si la
+ * lectura no es fiable deja todos los planes en SIN_VERIFICAR.
+ */
+function cargarConfirmacionesPlanificacion() {
+
+    const fecha =
+        normalizarFechaConfirmacionPlan(
+            fechaServidor
+        );
+
+
+    const datos =
+        obtenerDatosAplicacion();
+
+
+    const confirmacionesOk =
+        typeof datos.confirmaciones_ok === "boolean"
+            ? datos.confirmaciones_ok
+            : window.CRF_CONFIRMACIONES_OK_RECIBIDO === true
+                ? window.CRF_CONFIRMACIONES_OK === true
+                : !!(
+                    typeof CONFIG !== "undefined" &&
+                    CONFIG &&
+                    CONFIG.modo === "mock"
+                );
+
+
+    if (!confirmacionesOk) {
+
+        marcarConfirmacionesSinVerificar(
+            fecha,
+            "No se ha podido comprobar el estado de confirmación de las rutas."
+        );
+
+        return;
+    }
+
+
+    try {
+
+        const confirmaciones =
+            obtenerConfirmacionesCargadas();
+
+
+        aplicarConfirmacionesAPlanificacion(
+            confirmaciones,
+            fecha
+        );
+
+
+        estadoCargaConfirmaciones = {
+            comprobado: true,
+            ok: true,
+            fecha: fecha !== "" ? fecha : null,
+            error: "",
+            total: confirmaciones.length
+        };
+
+    } catch (error) {
+
+        marcarConfirmacionesSinVerificar(
+            fecha,
+            error && error.message
+                ? error.message
+                : String(error)
+        );
+    }
+}
+
+
+function obtenerEstadoCargaConfirmaciones() {
+
+    return {
+        comprobado: estadoCargaConfirmaciones.comprobado,
+        ok: estadoCargaConfirmaciones.ok,
+        fecha: estadoCargaConfirmaciones.fecha,
+        error: estadoCargaConfirmaciones.error,
+        total: estadoCargaConfirmaciones.total
+    };
+}
+
+
+/* ============================================================
+   BLOQUE B3 · SHA-256, VALIDADORES Y CÁLCULOS OBSOLETOS
+   ------------------------------------------------------------
+   Todo lo de este bloque es de SOLO LECTURA: ninguna función
+   modifica paradas, avisos, cálculos ni el estado de guardado.
+   (El único cambio de estado permitido es el de
+   plan.confirmacion en revalidarConfirmacionPlan, que nunca
+   desconfirma ni toca el contenido de la ruta.)
+
+   El hash reproduce EXACTAMENTE el del backend (B1):
+
+     sha256( serialización canónica )
+       - paradas ordenadas por `orden`
+       - 8 campos: orden | tipo | aviso_id | punto_id |
+                   nombre | estado | lat | lng
+       - unión con "|" y saltos de línea entre paradas
+       - UTF-8, coordenadas vacías como "" (nunca 0)
+       - NUNCA se usa parada.id (regla §45)
+============================================================ */
+
+const PREFIJO_HASH_PLANIFICACION_CLIENTE = "sha256:";
+
+
+// ============================================================
+// TEXTO Y COORDENADAS PARA EL HASH
+// ============================================================
+//
+// Reproduce textoSeguroParaGuardar y textoCoordenadaParaHash
+// del backend: recorte de textos y vacío -> "".
+//
+// ============================================================
+
+function textoHashPlanificacion(valor) {
+
+    if (
+        valor === null ||
+        valor === undefined
+    ) {
+
+        return "";
+    }
+
+
+    const tipo =
+        typeof valor;
+
+
+    if (
+        tipo === "string" ||
+        tipo === "number"
+    ) {
+
+        return String(valor).trim();
+    }
+
+
+    return "";
+}
+
+
+function textoCoordenadaHashPlanificacion(valor) {
+
+    if (
+        valor === null ||
+        valor === undefined ||
+        valor === ""
+    ) {
+
+        return "";
+    }
+
+
+    const numero =
+        Number(valor);
+
+
+    return isFinite(numero)
+        ? String(numero)
+        : "";
+}
+
+
+// ============================================================
+// SERIALIZACIÓN CANÓNICA DE LAS PARADAS
+// ============================================================
+//
+// Normaliza cada parada como la guarda el backend y produce la
+// cadena exacta que se firma. El orden es la POSICIÓN en la
+// lista (1..n), que es lo que envía construirPayloadPlanificacion
+// y lo que persiste el servidor.
+//
+// ============================================================
+
+function normalizarParadaParaHashPlanificacion(parada, indice) {
+
+    const origen =
+        parada && typeof parada === "object"
+            ? parada
+            : {};
+
+
+    const tipo =
+        textoHashPlanificacion(origen.tipo).toUpperCase();
+
+
+    const avisoId =
+        tipo === "AVISO"
+            ? textoHashPlanificacion(origen.avisoId)
+            : "";
+
+
+    const puntoId =
+        tipo === "PUNTO"
+            ? textoHashPlanificacion(origen.puntoId)
+            : "";
+
+
+    return {
+
+        orden:
+            indice + 1,
+
+        tipo:
+            tipo,
+
+        avisoId:
+            avisoId,
+
+        puntoId:
+            puntoId,
+
+        nombre:
+            textoHashPlanificacion(origen.nombre),
+
+        estado:
+            textoHashPlanificacion(origen.estado).toUpperCase(),
+
+        lat:
+            textoCoordenadaHashPlanificacion(origen.lat),
+
+        lng:
+            textoCoordenadaHashPlanificacion(origen.lng)
+    };
+}
+
+
+function serializarParadasParaHashPlanificacion(paradas) {
+
+    if (!Array.isArray(paradas)) {
+
+        return "";
+    }
+
+
+    const normalizadas =
+        paradas.map(
+            function(parada, indice) {
+
+                return normalizarParadaParaHashPlanificacion(
+                    parada,
+                    indice
+                );
+            }
+        );
+
+
+    normalizadas.sort(
+        function(a, b) {
+
+            return a.orden - b.orden;
+        }
+    );
+
+
+    return normalizadas
+        .map(
+            function(parada) {
+
+                return [
+
+                    String(parada.orden),
+
+                    parada.tipo,
+
+                    parada.avisoId,
+
+                    parada.puntoId,
+
+                    parada.nombre,
+
+                    parada.estado,
+
+                    parada.lat,
+
+                    parada.lng
+
+                ].join("|");
+            }
+        )
+        .join("\n");
+}
+
+
+// ============================================================
+// SHA-256 EN JAVASCRIPT PURO (misma implementación que B1)
+// ============================================================
+
+const CONSTANTES_SHA256_PLANIFICACION = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
+    0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+    0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+    0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+    0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+    0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+];
+
+
+function rotarDerechaSha256Planificacion(valor, bits) {
+
+    return (
+        (valor >>> bits) |
+        (valor << (32 - bits))
+    );
+}
+
+
+function hex32Sha256Planificacion(valor) {
+
+    return (
+        "00000000" +
+        (valor >>> 0).toString(16)
+    ).slice(-8);
+}
+
+
+function codificarUTF8Planificacion(texto) {
+
+    const bytes = [];
+
+
+    for (let i = 0; i < texto.length; i++) {
+
+        let codigo =
+            texto.charCodeAt(i);
+
+
+        if (
+            codigo >= 0xd800 &&
+            codigo <= 0xdbff
+        ) {
+
+            const siguiente =
+                texto.charCodeAt(i + 1);
+
+
+            if (
+                siguiente >= 0xdc00 &&
+                siguiente <= 0xdfff
+            ) {
+
+                codigo =
+                    0x10000 +
+                    ((codigo - 0xd800) << 10) +
+                    (siguiente - 0xdc00);
+
+                i++;
+            }
+        }
+
+
+        if (codigo < 0x80) {
+
+            bytes.push(codigo);
+
+        } else if (codigo < 0x800) {
+
+            bytes.push(
+                0xc0 | (codigo >> 6),
+                0x80 | (codigo & 0x3f)
+            );
+
+        } else if (codigo < 0x10000) {
+
+            bytes.push(
+                0xe0 | (codigo >> 12),
+                0x80 | ((codigo >> 6) & 0x3f),
+                0x80 | (codigo & 0x3f)
+            );
+
+        } else {
+
+            bytes.push(
+                0xf0 | (codigo >> 18),
+                0x80 | ((codigo >> 12) & 0x3f),
+                0x80 | ((codigo >> 6) & 0x3f),
+                0x80 | (codigo & 0x3f)
+            );
+        }
+    }
+
+
+    return bytes;
+}
+
+
+function sha256HexPlanificacion(texto) {
+
+    const entrada =
+        texto === null || texto === undefined
+            ? ""
+            : String(texto);
+
+
+    const bytes =
+        codificarUTF8Planificacion(entrada);
+
+
+    const longitudBits =
+        bytes.length * 8;
+
+
+    const relleno =
+        bytes.slice();
+
+
+    relleno.push(0x80);
+
+
+    while (relleno.length % 64 !== 56) {
+        relleno.push(0);
+    }
+
+
+    const longitudAlta =
+        Math.floor(longitudBits / 4294967296);
+
+    const longitudBaja =
+        longitudBits >>> 0;
+
+
+    relleno.push(
+        (longitudAlta >>> 24) & 0xff,
+        (longitudAlta >>> 16) & 0xff,
+        (longitudAlta >>> 8) & 0xff,
+        longitudAlta & 0xff,
+        (longitudBaja >>> 24) & 0xff,
+        (longitudBaja >>> 16) & 0xff,
+        (longitudBaja >>> 8) & 0xff,
+        longitudBaja & 0xff
+    );
+
+
+    let h0 = 0x6a09e667;
+    let h1 = 0xbb67ae85;
+    let h2 = 0x3c6ef372;
+    let h3 = 0xa54ff53a;
+    let h4 = 0x510e527f;
+    let h5 = 0x9b05688c;
+    let h6 = 0x1f83d9ab;
+    let h7 = 0x5be0cd19;
+
+
+    const w = new Array(64);
+
+
+    for (let bloque = 0; bloque < relleno.length; bloque += 64) {
+
+        for (let t = 0; t < 16; t++) {
+
+            const base =
+                bloque + t * 4;
+
+
+            w[t] = (
+                (relleno[base] << 24) |
+                (relleno[base + 1] << 16) |
+                (relleno[base + 2] << 8) |
+                relleno[base + 3]
+            );
+        }
+
+
+        for (let t = 16; t < 64; t++) {
+
+            const s0 =
+                rotarDerechaSha256Planificacion(w[t - 15], 7) ^
+                rotarDerechaSha256Planificacion(w[t - 15], 18) ^
+                (w[t - 15] >>> 3);
+
+
+            const s1 =
+                rotarDerechaSha256Planificacion(w[t - 2], 17) ^
+                rotarDerechaSha256Planificacion(w[t - 2], 19) ^
+                (w[t - 2] >>> 10);
+
+
+            w[t] =
+                (w[t - 16] + s0 + w[t - 7] + s1) | 0;
+        }
+
+
+        let a = h0;
+        let b = h1;
+        let c = h2;
+        let d = h3;
+        let e = h4;
+        let f = h5;
+        let g = h6;
+        let h = h7;
+
+
+        for (let t = 0; t < 64; t++) {
+
+            const S1 =
+                rotarDerechaSha256Planificacion(e, 6) ^
+                rotarDerechaSha256Planificacion(e, 11) ^
+                rotarDerechaSha256Planificacion(e, 25);
+
+
+            const ch =
+                (e & f) ^ (~e & g);
+
+
+            const temp1 =
+                (h + S1 + ch + CONSTANTES_SHA256_PLANIFICACION[t] + w[t]) | 0;
+
+
+            const S0 =
+                rotarDerechaSha256Planificacion(a, 2) ^
+                rotarDerechaSha256Planificacion(a, 13) ^
+                rotarDerechaSha256Planificacion(a, 22);
+
+
+            const maj =
+                (a & b) ^ (a & c) ^ (b & c);
+
+
+            const temp2 =
+                (S0 + maj) | 0;
+
+
+            h = g;
+            g = f;
+            f = e;
+            e = (d + temp1) | 0;
+            d = c;
+            c = b;
+            b = a;
+            a = (temp1 + temp2) | 0;
+        }
+
+
+        h0 = (h0 + a) | 0;
+        h1 = (h1 + b) | 0;
+        h2 = (h2 + c) | 0;
+        h3 = (h3 + d) | 0;
+        h4 = (h4 + e) | 0;
+        h5 = (h5 + f) | 0;
+        h6 = (h6 + g) | 0;
+        h7 = (h7 + h) | 0;
+    }
+
+
+    return (
+        hex32Sha256Planificacion(h0) +
+        hex32Sha256Planificacion(h1) +
+        hex32Sha256Planificacion(h2) +
+        hex32Sha256Planificacion(h3) +
+        hex32Sha256Planificacion(h4) +
+        hex32Sha256Planificacion(h5) +
+        hex32Sha256Planificacion(h6) +
+        hex32Sha256Planificacion(h7)
+    );
+}
+
+
+function calcularHashParadasPlanificacion(paradas) {
+
+    return (
+        PREFIJO_HASH_PLANIFICACION_CLIENTE +
+        sha256HexPlanificacion(
+            serializarParadasParaHashPlanificacion(
+                paradas
+            )
+        )
+    );
+}
+
+
+function calcularHashPlan(plan) {
+
+    return calcularHashParadasPlanificacion(
+        plan && Array.isArray(plan.paradas)
+            ? plan.paradas
+            : []
+    );
+}
+
+
+// ============================================================
+// RESULTADOS DE VALIDACIÓN
+// ============================================================
+
+function validacionCorrectaPlan(codigo) {
+
+    return {
+        ok: true,
+        codigo: codigo || "OK",
+        motivo: "",
+        detalle: null,
+        avisos: []
+    };
+}
+
+
+function validacionIncorrectaPlan(codigo, motivo, detalle, avisos) {
+
+    return {
+        ok: false,
+        codigo: codigo,
+        motivo: motivo,
+        detalle: detalle || null,
+        avisos: Array.isArray(avisos) ? avisos : []
+    };
+}
+
+
+// ============================================================
+// VALIDADOR · PARADAS (D-3)
+// ============================================================
+
+function validarParadasPlanParaConfirmar(plan) {
+
+    if (
+        !plan ||
+        typeof plan !== "object"
+    ) {
+
+        return validacionIncorrectaPlan(
+            "SIN_PLAN",
+            "No se ha encontrado la planificación."
+        );
+    }
+
+
+    const paradas =
+        Array.isArray(plan.paradas)
+            ? plan.paradas
+            : [];
+
+
+    if (paradas.length === 0) {
+
+        return validacionIncorrectaPlan(
+            "SIN_PARADAS",
+            "No se puede confirmar una planificación sin paradas."
+        );
+    }
+
+
+    return validacionCorrectaPlan();
+}
+
+
+// ============================================================
+// VALIDADOR · INTEGRIDAD DE PARADAS Y ORDEN (7.2)
+// ============================================================
+
+function validarIntegridadParadasPlanParaConfirmar(plan) {
+
+    const paradas =
+        plan && Array.isArray(plan.paradas)
+            ? plan.paradas
+            : [];
+
+
+    const avisosVistos = {};
+
+    const ordenesVistos = {};
+
+
+    for (let i = 0; i < paradas.length; i++) {
+
+        const parada =
+            paradas[i] || {};
+
+        const tipo =
+            textoHashPlanificacion(parada.tipo).toUpperCase();
+
+        const etiqueta =
+            "paradas[" + i + "]";
+
+
+        if (
+            tipo !== "AVISO" &&
+            tipo !== "PUNTO" &&
+            tipo !== "MAPA"
+        ) {
+
+            return validacionIncorrectaPlan(
+                "PARADA_TIPO_INVALIDO",
+                etiqueta + ".tipo: se espera AVISO, PUNTO o MAPA.",
+                { indice: i }
+            );
+        }
+
+
+        if (
+            parada.orden !== undefined &&
+            parada.orden !== null
+        ) {
+
+            const claveOrden =
+                String(parada.orden);
+
+
+            if (ordenesVistos[claveOrden] === true) {
+
+                return validacionIncorrectaPlan(
+                    "ORDEN_DUPLICADO",
+                    etiqueta + ".orden: el orden " +
+                        claveOrden + " está repetido.",
+                    { indice: i, orden: parada.orden }
+                );
+            }
+
+
+            ordenesVistos[claveOrden] = true;
+        }
+
+
+        if (tipo === "AVISO") {
+
+            const avisoId =
+                textoHashPlanificacion(parada.avisoId);
+
+
+            if (avisoId === "") {
+
+                return validacionIncorrectaPlan(
+                    "PARADA_SIN_AVISO",
+                    etiqueta + ".avisoId: es obligatorio en las paradas de tipo AVISO.",
+                    { indice: i }
+                );
+            }
+
+
+            if (avisosVistos[avisoId] === true) {
+
+                return validacionIncorrectaPlan(
+                    "AVISO_DUPLICADO",
+                    "El aviso " + avisoId +
+                        " aparece más de una vez en la ruta.",
+                    { indice: i, avisoId: avisoId }
+                );
+            }
+
+
+            avisosVistos[avisoId] = true;
+        }
+
+
+        if (tipo === "MAPA") {
+
+            const lat =
+                textoCoordenadaHashPlanificacion(parada.lat);
+
+            const lng =
+                textoCoordenadaHashPlanificacion(parada.lng);
+
+
+            if (lat === "" || lng === "") {
+
+                return validacionIncorrectaPlan(
+                    "PARADA_SIN_COORDENADAS",
+                    etiqueta +
+                        ": las paradas de tipo MAPA necesitan latitud y longitud.",
+                    { indice: i }
+                );
+            }
+        }
+
+
+        if (parada.reconstruidaDesdeAviso === true) {
+
+            return validacionIncorrectaPlan(
+                "PARADA_NO_PERSISTIDA",
+                etiqueta +
+                    ": la parada se reconstruyó desde un aviso y todavía no forma parte de la planificación guardada.",
+                { indice: i }
+            );
+        }
+    }
+
+
+    return validacionCorrectaPlan();
+}
+
+
+// ============================================================
+// VALIDADOR · GUARDADO PREVIO (D-4)
+// ============================================================
+
+function validarEstadoGuardadoPlanParaConfirmar(plan) {
+
+    if (
+        typeof motivoBloqueoGuardado === "function"
+    ) {
+
+        const bloqueo =
+            motivoBloqueoGuardado(plan);
+
+
+        if (bloqueo) {
+
+            return validacionIncorrectaPlan(
+                "GUARDADO_BLOQUEADO",
+                String(bloqueo)
+            );
+        }
+    }
+
+
+    if (plan && plan.modificado === true) {
+
+        return validacionIncorrectaPlan(
+            "CAMBIOS_SIN_GUARDAR",
+            "Hay cambios sin guardar: guarda la planificación antes de confirmarla."
+        );
+    }
+
+
+    if (!plan || plan.tienePlanGuardado !== true) {
+
+        return validacionIncorrectaPlan(
+            "SIN_GUARDAR",
+            "La planificación todavía no está guardada en el servidor."
+        );
+    }
+
+
+    return validacionCorrectaPlan();
+}
+
+
+// ============================================================
+// ANÁLISIS DE CÁLCULOS (D-1 · OSRM, GEOMETRÍA Y HORARIOS)
+// ============================================================
+//
+// "Vigente" se comprueba SIN modificar nada: se compara la
+// cadena de tramos calculada con las coordenadas actuales de
+// las paradas (en su orden) y la hora de salida con la que se
+// usó para los horarios.
+//
+// ============================================================
+
+function coordenadasCalculoIgualesPlan(a, b) {
+
+    if (!a || !b) {
+
+        return false;
+    }
+
+
+    return (
+        textoCoordenadaHashPlanificacion(a.lat) ===
+            textoCoordenadaHashPlanificacion(b.lat) &&
+        textoCoordenadaHashPlanificacion(a.lng) ===
+            textoCoordenadaHashPlanificacion(b.lng)
+    );
+}
+
+
+function cadenaTramosCorrespondePlan(plan, calculo) {
+
+    if (
+        !calculo ||
+        !Array.isArray(calculo.tramos)
+    ) {
+
+        return null;
+    }
+
+
+    const origen =
+        calculo.origenCRF;
+
+
+    if (!origen) {
+
+        return null;
+    }
+
+
+    /*
+     * A-2a · un cálculo cuyo origenCRF no coincida con el punto
+     * CRF configurado actualmente se considera obsoleto.
+     */
+    try {
+
+        const puntoConfigurado =
+            obtenerPuntoCRF('salida');
+
+        if (
+            !coordenadasCalculoIgualesPlan(
+                origen,
+                puntoConfigurado
+            )
+        ) {
+
+            return false;
+        }
+
+    } catch (error) {
+
+        return false;
+    }
+
+
+    const paradas =
+        plan && Array.isArray(plan.paradas)
+            ? plan.paradas
+            : [];
+
+
+    const puntos = [
+        { lat: origen.lat, lng: origen.lng }
+    ];
+
+
+    paradas.forEach(
+        function(parada) {
+
+            puntos.push({
+                lat: parada.lat,
+                lng: parada.lng
+            });
+        }
+    );
+
+
+    puntos.push({
+        lat: origen.lat,
+        lng: origen.lng
+    });
+
+
+    if (calculo.tramos.length !== puntos.length - 1) {
+
+        return false;
+    }
+
+
+    for (let i = 0; i < calculo.tramos.length; i++) {
+
+        const tramo =
+            calculo.tramos[i] || {};
+
+
+        if (
+            !coordenadasCalculoIgualesPlan(tramo.origen, puntos[i]) ||
+            !coordenadasCalculoIgualesPlan(tramo.destino, puntos[i + 1])
+        ) {
+
+            return false;
+        }
+    }
+
+
+    return true;
+}
+
+
+function analizarCalculosPlanParaConfirmar(plan) {
+
+    const calculo =
+        plan && plan.calculosRuta
+            ? plan.calculosRuta
+            : null;
+
+    const horarios =
+        plan && plan.calculosTemporales
+            ? plan.calculosTemporales
+            : null;
+
+    const paradas =
+        plan && Array.isArray(plan.paradas)
+            ? plan.paradas
+            : [];
+
+
+    const tramos =
+        calculo && Array.isArray(calculo.tramos)
+            ? calculo.tramos
+            : [];
+
+
+    return {
+
+        calculo:
+            calculo,
+
+        estado:
+            calculo ? textoHashPlanificacion(calculo.estado) : "",
+
+        tramos:
+            tramos.length,
+
+        tramosEsperados:
+            paradas.length + 1,
+
+        cadenaCoincide:
+            cadenaTramosCorrespondePlan(plan, calculo),
+
+        tramoError:
+            tramos.some(
+                function(tramo) {
+
+                    return (
+                        !tramo ||
+                        textoHashPlanificacion(tramo.estado).toUpperCase() !== "OK"
+                    );
+                }
+            ),
+
+        geometriaEstado:
+            calculo
+                ? textoHashPlanificacion(calculo.geometriaEstado)
+                : "",
+
+        geometriaCompleta:
+            !!(calculo &&
+                Array.isArray(calculo.geometria) &&
+                calculo.geometria.length >= 2),
+
+        horarios:
+            horarios,
+
+        estadoHorarios:
+            horarios ? textoHashPlanificacion(horarios.estado) : "",
+
+        horariosParadas:
+            horarios && Array.isArray(horarios.paradas)
+                ? horarios.paradas.length
+                : 0,
+
+        horaSalidaCalculo:
+            horarios && horarios.horaSalidaCalculo !== undefined
+                ? horarios.horaSalidaCalculo
+                : null,
+
+        horaSalidaPlan:
+            plan ? plan.horaSalida : null
+    };
+}
+
+
+function validarCalculoPlanParaConfirmar(plan) {
+
+    const analisis =
+        analizarCalculosPlanParaConfirmar(plan);
+
+
+    if (!analisis.calculo) {
+
+        return validacionIncorrectaPlan(
+            "CALCULO_PENDIENTE",
+            "La ruta no tiene un cálculo OSRM. Recalcula la planificación.",
+            analisis
+        );
+    }
+
+
+    if (analisis.estado !== "OK") {
+
+        return validacionIncorrectaPlan(
+            "CALCULO_ERROR",
+            "El cálculo de la ruta no es válido (estado " +
+                (analisis.estado || "desconocido") + ").",
+            analisis
+        );
+    }
+
+
+    if (analisis.cadenaCoincide === null) {
+
+        return validacionIncorrectaPlan(
+            "CALCULO_SIN_VERIFICAR",
+            "No se puede acreditar que el cálculo corresponda a las paradas actuales.",
+            analisis
+        );
+    }
+
+
+    if (
+        analisis.cadenaCoincide === false ||
+        analisis.tramos !== analisis.tramosEsperados
+    ) {
+
+        return validacionIncorrectaPlan(
+            "CALCULO_OBSOLETO",
+            "El cálculo no corresponde a las paradas actuales (orden, altas o bajas). Recalcula la ruta.",
+            analisis
+        );
+    }
+
+
+    if (analisis.tramoError) {
+
+        return validacionIncorrectaPlan(
+            "TRAMO_ERROR",
+            "Hay tramos de la ruta con error de cálculo.",
+            analisis
+        );
+    }
+
+
+    if (
+        analisis.geometriaEstado !== "OK" ||
+        !analisis.geometriaCompleta
+    ) {
+
+        return validacionIncorrectaPlan(
+            "GEOMETRIA_INCOMPLETA",
+            "Falta el trazado por carretera de la ruta. Recalcula la ruta.",
+            analisis
+        );
+    }
+
+
+    if (!analisis.horarios) {
+
+        return validacionIncorrectaPlan(
+            "HORARIOS_INCOMPLETOS",
+            "La ruta no tiene horarios calculados.",
+            analisis
+        );
+    }
+
+
+    if (analisis.estadoHorarios !== "OK") {
+
+        return validacionIncorrectaPlan(
+            "HORARIOS_INCOMPLETOS",
+            "Los horarios de la ruta no están completos (estado " +
+                (analisis.estadoHorarios || "desconocido") + ").",
+            analisis
+        );
+    }
+
+
+    if (
+        analisis.horariosParadas !== analisis.tramosEsperados - 1
+    ) {
+
+        return validacionIncorrectaPlan(
+            "HORARIOS_OBSOLETOS",
+            "Los horarios no corresponden a las paradas actuales. Recalcula la ruta.",
+            analisis
+        );
+    }
+
+
+    if (
+        analisis.horaSalidaCalculo === null ||
+        analisis.horaSalidaCalculo === undefined
+    ) {
+
+        return validacionIncorrectaPlan(
+            "HORARIOS_SIN_VERIFICAR",
+            "No se puede acreditar que los horarios correspondan a la hora de salida actual. Recalcula la ruta.",
+            analisis
+        );
+    }
+
+
+    if (
+        textoHashPlanificacion(analisis.horaSalidaCalculo) !==
+        textoHashPlanificacion(analisis.horaSalidaPlan)
+    ) {
+
+        return validacionIncorrectaPlan(
+            "HORARIOS_OBSOLETOS",
+            "La hora de salida cambió después de calcular los horarios. Recalcula la ruta.",
+            analisis
+        );
+    }
+
+
+    return validacionCorrectaPlan("CALCULO_OK");
+}
+
+
+// ============================================================
+// VALIDADOR · AVISOS (D-2)
+// ============================================================
+
+function vehiculoDelAvisoPlan(aviso) {
+
+    if (!aviso) {
+
+        return "";
+    }
+
+
+    return textoHashPlanificacion(
+        aviso.vehiculo_id ||
+        aviso.vehiculo ||
+        aviso.id_vehiculo
+    );
+}
+
+
+function validarAvisosPlanParaConfirmar(plan, opciones) {
+
+    const avisos =
+        opciones && Array.isArray(opciones.avisos)
+            ? opciones.avisos
+            : (
+                typeof obtenerTodosAvisos === "function"
+                    ? obtenerTodosAvisos()
+                    : []
+            );
+
+
+    const indice = {};
+
+
+    avisos.forEach(
+        function(aviso) {
+
+            const id =
+                textoHashPlanificacion(
+                    typeof obtenerIdAviso === "function"
+                        ? obtenerIdAviso(aviso)
+                        : (aviso && (aviso.id_aviso || aviso.id))
+                );
+
+
+            if (id === "") {
+                return;
+            }
+
+
+            indice[id] = aviso;
+        }
+    );
+
+
+    const paradas =
+        plan && Array.isArray(plan.paradas)
+            ? plan.paradas
+            : [];
+
+
+    const afectados = [];
+
+
+    for (let i = 0; i < paradas.length; i++) {
+
+        const parada =
+            paradas[i] || {};
+
+
+        if (
+            textoHashPlanificacion(parada.tipo).toUpperCase() !== "AVISO"
+        ) {
+
+            continue;
+        }
+
+
+        const avisoId =
+            textoHashPlanificacion(parada.avisoId);
+
+
+        if (avisoId === "") {
+
+            continue;
+        }
+
+
+        const aviso =
+            indice[avisoId];
+
+
+        if (!aviso) {
+
+            afectados.push({
+                avisoId: avisoId,
+                orden: i + 1,
+                motivo: "No se encuentra el aviso asociado.",
+                codigo: "AVISO_NO_ENCONTRADO",
+                estado: "",
+                vehiculoId: ""
+            });
+
+            continue;
+        }
+
+
+        const estado =
+            typeof normalizarEstado === "function"
+                ? normalizarEstado(aviso.estado)
+                : textoHashPlanificacion(aviso.estado).toUpperCase();
+
+        const vehiculoId =
+            vehiculoDelAvisoPlan(aviso);
+
+
+        if (estado === "RECOGIDO") {
+
+            afectados.push({
+                avisoId: avisoId,
+                orden: i + 1,
+                motivo: "Aviso ya recogido.",
+                codigo: "AVISO_RECOGIDO",
+                estado: estado,
+                vehiculoId: vehiculoId
+            });
+
+            continue;
+        }
+
+
+        if (
+            vehiculoId !== "" &&
+            String(vehiculoId) !== String(plan.vehiculoId)
+        ) {
+
+            afectados.push({
+                avisoId: avisoId,
+                orden: i + 1,
+                motivo: "Aviso reasignado al vehículo " + vehiculoId + ".",
+                codigo: "AVISO_REASIGNADO",
+                estado: estado,
+                vehiculoId: vehiculoId
+            });
+
+            continue;
+        }
+
+
+        if (estado !== "ASIGNADO") {
+
+            afectados.push({
+                avisoId: avisoId,
+                orden: i + 1,
+                motivo: "Estado del aviso incompatible con la confirmación.",
+                codigo: "AVISO_ESTADO_INCOMPATIBLE",
+                estado: estado,
+                vehiculoId: vehiculoId
+            });
+        }
+    }
+
+
+    if (afectados.length > 0) {
+
+        const primero =
+            afectados[0];
+
+
+        return validacionIncorrectaPlan(
+            primero.codigo,
+            "Hay avisos de la ruta que impiden confirmarla.",
+            { total: afectados.length },
+            afectados
+        );
+    }
+
+
+    return validacionCorrectaPlan();
+}
+
+
+// ============================================================
+// VALIDADOR · CONFIRMACIÓN VIGENTE (D-6)
+// ============================================================
+//
+// Compara el hash actual del contenido con el guardado al
+// confirmar. NO desconfirma: solo informa (y permite marcar el
+// estado con revalidarConfirmacionPlan).
+//
+// ============================================================
+
+function validarConfirmacionVigentePlan(plan) {
+
+    const hashActual =
+        calcularHashPlan(plan);
+
+
+    const confirmacion =
+        plan && plan.confirmacion && typeof plan.confirmacion === "object"
+            ? plan.confirmacion
+            : null;
+
+
+    if (
+        !confirmacion ||
+        confirmacion.estado === "SIN_CONFIRMAR"
+    ) {
+
+        return {
+            ok: true,
+            codigo: "SIN_CONFIRMACION",
+            motivo: "",
+            estado: "SIN_CONFIRMAR",
+            hashActual: hashActual,
+            hashGuardado: "",
+            coincide: null
+        };
+    }
+
+
+    const hashGuardado =
+        textoHashPlanificacion(confirmacion.paradasHash);
+
+
+    if (hashGuardado === "") {
+
+        return {
+            ok: false,
+            codigo: "CONFIRMACION_INVALIDA",
+            motivo: "La confirmación no tiene huella del contenido.",
+            estado: "INVALIDA",
+            hashActual: hashActual,
+            hashGuardado: "",
+            coincide: false
+        };
+    }
+
+
+    const coincide =
+        hashGuardado === hashActual;
+
+
+    if (!coincide) {
+
+        return {
+            ok: false,
+            codigo: "CONFIRMACION_INVALIDA",
+            motivo: "El contenido de la ruta cambió desde que se confirmó.",
+            estado: "INVALIDA",
+            hashActual: hashActual,
+            hashGuardado: hashGuardado,
+            coincide: false
+        };
+    }
+
+
+    return {
+        ok: true,
+        codigo: "CONFIRMADA",
+        motivo: "",
+        estado: "CONFIRMADA",
+        hashActual: hashActual,
+        hashGuardado: hashGuardado,
+        coincide: true
+    };
+}
+
+
+function revalidarConfirmacionPlan(plan) {
+
+    const vigente =
+        validarConfirmacionVigentePlan(plan);
+
+
+    if (
+        plan &&
+        plan.confirmacion &&
+        typeof plan.confirmacion === "object"
+    ) {
+
+        plan.confirmacion.hashActual = vigente.hashActual;
+
+
+        if (vigente.codigo === "CONFIRMACION_INVALIDA") {
+
+            plan.confirmacion.estado = "INVALIDA";
+
+            plan.confirmacion.hashVerificado = true;
+
+        } else if (vigente.codigo === "CONFIRMADA") {
+
+            plan.confirmacion.estado = "CONFIRMADA";
+
+            plan.confirmacion.hashVerificado = true;
+        }
+    }
+
+
+    return vigente;
+}
+
+
+// ============================================================
+// VALIDACIÓN COMPLETA PREVIA A LA CONFIRMACIÓN
+// ============================================================
+//
+// Devuelve TODOS los bloqueos (no solo el primero) para que la
+// interfaz pueda listarlos. No modifica nada.
+//
+// ============================================================
+
+function validarPlanParaConfirmar(plan, opciones) {
+
+    const errores = [];
+
+    const avisosAfectados = [];
+
+
+    function acumular(resultado) {
+
+        if (!resultado || resultado.ok === true) {
+
+            return;
+        }
+
+
+        errores.push({
+            codigo: resultado.codigo,
+            motivo: resultado.motivo,
+            detalle: resultado.detalle
+        });
+
+
+        (resultado.avisos || []).forEach(
+            function(aviso) {
+
+                avisosAfectados.push(aviso);
+            }
+        );
+    }
+
+
+    const paradas =
+        validarParadasPlanParaConfirmar(plan);
+
+    acumular(paradas);
+
+
+    if (!plan) {
+
+        return {
+            ok: false,
+            codigo: "SIN_PLAN",
+            errores: errores,
+            avisosAfectados: [],
+            calculo: null,
+            contenido: null,
+            confirmacion: null
+        };
+    }
+
+
+    const integridad =
+        validarIntegridadParadasPlanParaConfirmar(plan);
+
+    acumular(integridad);
+
+
+    const guardado =
+        validarEstadoGuardadoPlanParaConfirmar(plan);
+
+    acumular(guardado);
+
+
+    const calculo =
+        validarCalculoPlanParaConfirmar(plan);
+
+    acumular(calculo);
+
+
+    const avisos =
+        validarAvisosPlanParaConfirmar(plan, opciones);
+
+    acumular(avisos);
+
+
+    return {
+
+        ok: errores.length === 0,
+
+        codigo: errores.length > 0
+            ? errores[0].codigo
+            : "OK",
+
+        errores: errores,
+
+        avisosAfectados: avisosAfectados,
+
+        calculo:
+            analizarCalculosPlanParaConfirmar(plan),
+
+        contenido:
+            capturarContenidoPlanificacion(plan),
+
+        confirmacion:
+            validarConfirmacionVigentePlan(plan)
+    };
+}
+
+
+// ============================================================
+// CONTENIDO QUE DEFINE LA RUTA (D-4 · D-5)
+// ============================================================
+//
+// Separa lo que forma parte del contenido confirmado (paradas,
+// ruta diaria y hora de salida) de los datos derivados
+// (geometría, distancias, duraciones y horarios), que pueden
+// recalcularse sin cambiar la ruta.
+//
+// ============================================================
+
+function capturarContenidoPlanificacion(plan) {
+
+    return {
+
+        hashParadas:
+            calcularHashPlan(plan),
+
+        rutaActiva:
+            textoHashPlanificacion(plan && plan.rutaActiva),
+
+        horaSalida:
+            textoHashPlanificacion(plan && plan.horaSalida),
+
+        totalParadas:
+            plan && Array.isArray(plan.paradas)
+                ? plan.paradas.length
+                : 0
+    };
+}
+
+
+function compararContenidoPlanificacion(antes, plan) {
+
+    const despues =
+        capturarContenidoPlanificacion(plan);
+
+
+    const referencia =
+        antes && typeof antes === "object"
+            ? antes
+            : { hashParadas: "", rutaActiva: "", horaSalida: "" };
+
+
+    const paradasCambiadas =
+        referencia.hashParadas !== despues.hashParadas;
+
+    const rutaCambiada =
+        referencia.rutaActiva !== despues.rutaActiva;
+
+    const horaCambiada =
+        referencia.horaSalida !== despues.horaSalida;
+
+
+    const cambios = [];
+
+
+    if (paradasCambiadas) {
+        cambios.push("PARADAS");
+    }
+
+    if (rutaCambiada) {
+        cambios.push("RUTA");
+    }
+
+    if (horaCambiada) {
+        cambios.push("HORA");
+    }
+
+
+    return {
+        antes: referencia,
+        despues: despues,
+        paradasCambiadas: paradasCambiadas,
+        rutaCambiada: rutaCambiada,
+        horaCambiada: horaCambiada,
+        cambio:
+            cambios.length === 0
+                ? "NINGUNO"
+                : cambios.length > 1
+                    ? "VARIOS"
+                    : cambios[0],
+        soloDerivados:
+            cambios.length === 0
+    };
 }
 
 
@@ -6262,47 +9113,61 @@ function unirCoordenadasGeometriaOSRM(tramos) {
 
 async function calcularRutasRealesVehiculo(
     vehiculoId,
-    versionLocal
+    versionLocal,
+    opciones
 ) {
-
-    const plan =
-        planificacionDia[
-            vehiculoId
-        ];
+    const plan = planificacionDia[vehiculoId];
 
     if (!plan) {
         return null;
     }
 
-    const paradas =
-        plan.paradas || [];
+    const configuracion =
+        opciones && typeof opciones === "object"
+            ? opciones
+            : {};
 
-    const origenCRF = {
-        lat: 39.341839,
-        lng: -0.320019
-    };
+    const signal = configuracion.signal || null;
+    const paradas = plan.paradas || [];
+
+    const origenCRF = obtenerPuntoCRF('salida');
 
     const tramos = [];
-
     let estadoGeneral = "OK";
 
-    const puntos =
-        [
-            origenCRF,
-            ...paradas.map(
-                parada => ({
-                    lat: obtenerLat(
-                        parada
-                    ),
-                    lng: obtenerLng(
-                        parada
-                    )
-                })
-            ),
-            origenCRF
-        ];
+    const puntos = [
+        origenCRF,
+        ...paradas.map(
+            parada => ({
+                lat: obtenerLat(parada),
+                lng: obtenerLng(parada)
+            })
+        ),
+        origenCRF
+    ];
 
     for (let i = 0; i < puntos.length - 1; i++) {
+        /*
+         * A-1.3a · antes de cada tramo se comprueba la cancelación
+         * y la vigencia de la versión. Una cancelación detiene el
+         * bucle sin lanzar los tramos restantes.
+         */
+        if (signal && signal.aborted === true) {
+            return {
+                estado: "CANCELADO",
+                cancelado: true,
+                descartado: false,
+                tramos: tramos
+            };
+        }
+
+        if (!versionVigente(vehiculoId, versionLocal)) {
+            return {
+                estado: "DESCARTADO",
+                descartado: true,
+                tramos: tramos
+            };
+        }
 
         const origen = puntos[i];
         const destino = puntos[i + 1];
@@ -6322,50 +9187,47 @@ async function calcularRutasRealesVehiculo(
         };
 
         try {
-
             const resultado = await obtenerRutaOSRM(
+                origen,
+                destino,
+                signal ? { signal } : undefined
+            );
+
+            tramo.distanciaMetros = Number(resultado.distanciaMetros);
+            tramo.duracionSegundos = Number(resultado.duracionSegundos);
+
+            const geometriaTramo = extraerCoordenadasGeometriaOSRM(
+                resultado.ruta,
                 origen,
                 destino
             );
 
-            tramo.distanciaMetros =
-                Number(
-                    resultado.distanciaMetros
-                );
-
-            tramo.duracionSegundos =
-                Number(
-                    resultado.duracionSegundos
-                );
-
-
-            const geometriaTramo =
-                extraerCoordenadasGeometriaOSRM(
-                    resultado.ruta,
-                    origen,
-                    destino
-                );
-
-
             if (geometriaTramo.length >= 2) {
-
-                tramo.coordenadas =
-                    geometriaTramo;
-
-                tramo.geometriaEstado =
-                    "OK";
-
+                tramo.coordenadas = geometriaTramo;
+                tramo.geometriaEstado = "OK";
             } else {
-
-                tramo.geometriaEstado =
-                    "SIN_GEOMETRIA";
+                tramo.geometriaEstado = "SIN_GEOMETRIA";
+            }
+        } catch (error) {
+            /*
+             * A-1.3a · una cancelación no es un fallo de OSRM: no se
+             * marca el tramo como ERROR ni se establece ERROR_PARCIAL,
+             * y no se escribe ninguna geometría.
+             */
+            if (
+                esCancelacionOSRM(error) ||
+                (signal && signal.aborted === true)
+            ) {
+                return {
+                    estado: "CANCELADO",
+                    cancelado: true,
+                    descartado: false,
+                    tramos: tramos
+                };
             }
 
-        } catch (error) {
-
             tramo.estado = "ERROR";
-            tramo.geometriaEstado =
-                "ERROR";
+            tramo.geometriaEstado = "ERROR";
             tramo.error =
                 error && error.message
                     ? error.message
@@ -6373,27 +9235,31 @@ async function calcularRutasRealesVehiculo(
 
             estadoGeneral = "ERROR_PARCIAL";
 
-            console.warn(
-                "OSRM: fallo en tramo",
-                i,
-                error
-            );
+            console.warn("OSRM: fallo en tramo", i, error);
         }
 
         tramos.push(tramo);
     }
 
     /*
-     * FASE B · Si durante los tramos OSRM empezó un recálculo
-     * más reciente, esta respuesta es antigua: termina sin
-     * escribir en planificacionDia.
+     * A-1.3a · si la cancelación llega tras el último tramo,
+     * tampoco se publica la geometría nueva.
      */
-    if (
-        !versionVigente(
-            vehiculoId,
-            versionLocal
-        )
-    ) {
+    if (signal && signal.aborted === true) {
+        return {
+            estado: "CANCELADO",
+            cancelado: true,
+            descartado: false,
+            tramos: tramos
+        };
+    }
+
+    /*
+     * FASE B · Si durante los tramos OSRM empezó un recálculo más
+     * reciente, esta respuesta es antigua: termina sin escribir
+     * en planificacionDia.
+     */
+    if (!versionVigente(vehiculoId, versionLocal)) {
         return {
             estado: "DESCARTADO",
             descartado: true,
@@ -6401,26 +9267,48 @@ async function calcularRutasRealesVehiculo(
         };
     }
 
-
     /*
      * BLOQUE 7 · Solo se publica una geometría completa cuando
      * todos los tramos tienen coordenadas válidas. Si falta un
-     * tramo, no se dibuja un recorrido parcial ni una línea
-     * recta: los tiempos pueden seguir calculándose, pero el
-     * mapa no presenta una ruta ficticia.
+     * tramo, no se dibuja un recorrido parcial ni una línea recta.
      */
-    const geometria =
-        unirCoordenadasGeometriaOSRM(
-            tramos
+    /*
+     * A-4 · distancia total de la ruta: suma de los tramos
+     * OSRM válidos. Un tramo en ERROR no aporta distancia.
+     */
+    const distanciaTotalMetros =
+        tramos.reduce(
+            (total, tramo) => {
+                if (
+                    !tramo ||
+                    tramo.estado !== "OK"
+                ) {
+                    return total;
+                }
+
+                const distancia =
+                    Number(
+                        tramo.distanciaMetros
+                    );
+
+                if (
+                    !Number.isFinite(distancia) ||
+                    distancia < 0
+                ) {
+                    return total;
+                }
+
+                return total + distancia;
+            },
+            0
         );
 
+    const geometria = unirCoordenadasGeometriaOSRM(tramos);
 
     const geometriaEstado =
-        estadoGeneral === "OK" &&
-        geometria.length >= 2
+        estadoGeneral === "OK" && geometria.length >= 2
             ? "OK"
             : "SIN_GEOMETRIA";
-
 
     plan.calculosRuta = {
         estado: estadoGeneral,
@@ -6430,7 +9318,8 @@ async function calcularRutasRealesVehiculo(
         },
         tramos: tramos,
         geometria: geometria,
-        geometriaEstado: geometriaEstado
+        geometriaEstado: geometriaEstado,
+        distanciaTotalMetros: distanciaTotalMetros
     };
 
     return plan.calculosRuta;
@@ -6563,7 +9452,8 @@ function calcularTiemposPlanificacionVehiculo(
             tiempoTotalConduccionSegundos: 0,
             tiempoTotalRecogidasSegundos: 0,
             tiempoTotalEstimadoSegundos: 0,
-            horaRegresoEstimada: null
+            horaRegresoEstimada: null,
+            distanciaTotalMetros: null
         };
 
         return plan.calculosTemporales;
@@ -6597,7 +9487,8 @@ function calcularTiemposPlanificacionVehiculo(
             tiempoTotalConduccionSegundos: 0,
             tiempoTotalRecogidasSegundos: 0,
             tiempoTotalEstimadoSegundos: 0,
-            horaRegresoEstimada: null
+            horaRegresoEstimada: null,
+            distanciaTotalMetros: null
         };
 
         return plan.calculosTemporales;
@@ -6687,6 +9578,37 @@ function calcularTiemposPlanificacionVehiculo(
             )
             : 0;
 
+    /*
+     * A-4 · distancia total de la ruta: suma de los tramos
+     * OSRM válidos. Un tramo en ERROR no aporta distancia.
+     */
+    const distanciaTotalMetros =
+        tramos.reduce(
+            (total, tramo) => {
+                if (
+                    !tramo ||
+                    tramo.estado !== "OK"
+                ) {
+                    return total;
+                }
+
+                const distancia =
+                    Number(
+                        tramo.distanciaMetros
+                    );
+
+                if (
+                    !Number.isFinite(distancia) ||
+                    distancia < 0
+                ) {
+                    return total;
+                }
+
+                return total + distancia;
+            },
+            0
+        );
+
     const tiempoTotalConduccionSegundos =
         tramos.reduce(
             (total, tramo) => {
@@ -6736,13 +9658,29 @@ function calcularTiemposPlanificacionVehiculo(
             tiempoTotalConduccionSegundos: 0,
             tiempoTotalRecogidasSegundos: 0,
             tiempoTotalEstimadoSegundos: 0,
-            horaRegresoEstimada: null
+            horaRegresoEstimada: null,
+            distanciaTotalMetros: null
         };
     }
 
 
     plan.calculosTemporales = {
+        /*
+         * A-4 · distancia total de la ruta calculada.
+         */
+        distanciaTotalMetros:
+            distanciaTotalMetros,
+
         estado: "OK",
+
+        /*
+         * B3 · Hora de salida con la que se calcularon los
+         * horarios. Permite detectar horarios obsoletos cuando
+         * la salida cambia, sin tocar las paradas (D-5).
+         */
+        horaSalidaCalculo:
+            plan.horaSalida,
+
         paradas: calculosParadas,
         tiempoTotalConduccionSegundos:
             tiempoTotalConduccionSegundos,
@@ -6777,70 +9715,61 @@ if (typeof globalThis !== "undefined") {
 
 async function recalcularPlanificacionVehiculo(
     vehiculoId,
-    versionLocal
+    versionLocal,
+    opciones
 ) {
-
     /*
-     * BLOQUE 8 · identidad del plan al iniciar el cálculo. Si
-     * una recarga de día reconstruye el plan mientras OSRM
-     * responde, la fase de tiempos no puede escribir sobre el
-     * plan nuevo usando los tramos del plan anterior.
+     * BLOQUE 8 · identidad del plan al iniciar el cálculo. Si una
+     * recarga de día reconstruye el plan mientras OSRM responde,
+     * la fase de tiempos no puede escribir sobre el plan nuevo
+     * usando los tramos del plan anterior.
      */
-    const planInicial =
-        planificacionDia[vehiculoId] || null;
-
+    const planInicial = planificacionDia[vehiculoId] || null;
 
     try {
+        const resultadoRuta = await calcularRutasRealesVehiculo(
+            vehiculoId,
+            versionLocal,
+            opciones
+        );
 
-        const resultadoRuta =
-            await calcularRutasRealesVehiculo(
-                vehiculoId,
-                versionLocal
-            );
-
-
-        if (
-            resultadoRuta &&
-            resultadoRuta.descartado === true
-        ) {
+        /*
+         * A-1.3a · una cancelación no es un error: se devuelve tal
+         * cual, sin calcular horarios ni tocar la geometría.
+         */
+        if (resultadoRuta && resultadoRuta.cancelado === true) {
             return resultadoRuta;
         }
 
+        if (resultadoRuta && resultadoRuta.descartado === true) {
+            return resultadoRuta;
+        }
 
         if (
             !planInicial ||
             planificacionDia[vehiculoId] !== planInicial
         ) {
-
             return {
                 estado: "DESCARTADO",
                 descartado: true
             };
         }
 
-
-        if (
-            !resultadoRuta ||
-            resultadoRuta.estado !== "OK"
-        ) {
+        if (!resultadoRuta || resultadoRuta.estado !== "OK") {
             return {
                 estado: "ERROR",
-                error:
-                    "La fase OSRM no está OK. No se calculan tiempos temporales.",
+                error: "La fase OSRM no está OK. No se calculan tiempos temporales.",
                 osrm: resultadoRuta || null
             };
         }
 
-        const resultadoTemporal =
-            calcularTiemposPlanificacionVehiculo(
-                vehiculoId,
-                versionLocal
-            );
+        const resultadoTemporal = calcularTiemposPlanificacionVehiculo(
+            vehiculoId,
+            versionLocal
+        );
 
         return resultadoTemporal;
-
     } catch (error) {
-
         return {
             estado: "ERROR",
             error:
@@ -6864,98 +9793,107 @@ if (typeof globalThis !== "undefined") {
 ============================================================ */
 
 async function recalcularYActualizarPlanificacionVehiculo(
-    vehiculoId
+    vehiculoId,
+    opciones
 ) {
-
-    const plan =
-        planificacionDia[
-            vehiculoId
-        ];
+    const plan = planificacionDia[vehiculoId];
 
     if (!plan) {
         return {
             estado: "ERROR",
-            error:
-                `No existe planificación para el vehículo ${vehiculoId}.`
+            error: `No existe planificación para el vehículo ${vehiculoId}.`
         };
     }
 
+    /*
+     * A-1.3a · controlador propio del vehículo. Registrar uno nuevo
+     * cancela el cálculo anterior del mismo vehículo; el finally
+     * solo libera su propia entrada.
+     */
+    const controlador = registrarControladorCalculoOSRM(vehiculoId);
+
+
+    /*
+     * A-1.3c · hook opcional de observación. Se ejecuta justo
+     * después del registro y antes del primer await. No altera el
+     * cálculo; si lanza, se captura y el cálculo continúa.
+     */
+    if (
+        controlador &&
+        opciones &&
+        typeof opciones.alRegistrarControlador === "function"
+    ) {
+
+        try {
+
+            opciones.alRegistrarControlador(
+                controlador
+            );
+
+        } catch (error) {
+
+            /* el hook nunca puede impedir el cálculo */
+        }
+    }
+
+
+    const opcionesCalculo =
+        controlador
+            ? { signal: controlador.signal }
+            : undefined;
 
     /*
      * FASE B · Cada recálculo abre una versión nueva para el
      * vehículo. Solo la versión vigente puede aplicar resultados;
      * las respuestas antiguas se descartan sin escribir.
      */
-    versionesRecalculoPlanificacion[
-        vehiculoId
-    ] =
-        (
-            versionesRecalculoPlanificacion[
-                vehiculoId
-            ] || 0
-        ) + 1;
+    versionesRecalculoPlanificacion[vehiculoId] =
+        (versionesRecalculoPlanificacion[vehiculoId] || 0) + 1;
 
-    const versionLocal =
-        versionesRecalculoPlanificacion[
-            vehiculoId
-        ];
-
+    const versionLocal = versionesRecalculoPlanificacion[vehiculoId];
 
     try {
+        const resultado = await recalcularPlanificacionVehiculo(
+            vehiculoId,
+            versionLocal,
+            opcionesCalculo
+        );
 
-        const resultado =
-            await recalcularPlanificacionVehiculo(
-                vehiculoId,
-                versionLocal
-            );
+        /*
+         * A-1.3a · cancelación: no se redibuja el mapa, no se
+         * presenta como error y la geometría anterior se mantiene.
+         */
+        if (resultado && resultado.cancelado === true) {
+            return resultado;
+        }
 
-        if (
-            resultado &&
-            resultado.estado === "ERROR"
-        ) {
-
+        if (resultado && resultado.estado === "ERROR") {
             /*
              * BLOQUE 7 · un cálculo fallido no puede dejar en el
              * mapa el trazado de una versión anterior. La función
              * de dibujo decide si aún hay geometría válida.
              */
-            if (
-                typeof dibujarRutas ===
-                "function"
-            ) {
+            if (typeof dibujarRutas === "function") {
                 dibujarRutas();
             }
 
-
             return resultado;
         }
 
-
-        if (
-            resultado &&
-            resultado.descartado === true
-        ) {
+        if (resultado && resultado.descartado === true) {
             return resultado;
         }
 
-        if (
-            typeof renderizarPlanificacion ===
-            "function"
-        ) {
+        if (typeof renderizarPlanificacion === "function") {
             renderizarPlanificacion();
         }
 
-        if (
-            typeof dibujarRutas ===
-            "function"
-        ) {
+        if (typeof dibujarRutas === "function") {
             dibujarRutas();
         }
 
         return resultado;
-
     } catch (error) {
-
         return {
             estado: "ERROR",
             error:
@@ -6963,6 +9901,12 @@ async function recalcularYActualizarPlanificacionVehiculo(
                     ? error.message
                     : "Error al recalcular y actualizar la planificación del vehículo."
         };
+    } finally {
+        /*
+         * Solo el controlador vigente limpia la entrada: el finally
+         * de un cálculo antiguo no puede borrar el de uno nuevo.
+         */
+        liberarControladorCalculoOSRM(vehiculoId, controlador);
     }
 }
 
@@ -6975,6 +9919,803 @@ if (typeof globalThis !== "undefined") {
     globalThis.recalcularYActualizarPlanificacionVehiculo =
         recalcularYActualizarPlanificacionVehiculo;
 }
+
+
+/* ============================================================
+   RECALCULAR TODOS LOS VEHÍCULOS CON PARADAS
+   ------------------------------------------------------------
+   Recorre los planes en orden y reutiliza el recálculo individual.
+   No cambia la selección ni el orden de las paradas. El mapa se
+   refresca al final con todas las geometrías válidas disponibles.
+============================================================ */
+
+function crearResumenRecalculoTodos(
+    calculados,
+    fallidos,
+    omitidos,
+    cancelados
+) {
+
+    return (
+        "completadas: " +
+        calculados.length +
+        " · fallidas: " +
+        fallidos.length +
+        " · omitidas: " +
+        omitidos.length +
+        " · canceladas: " +
+        (cancelados || []).length
+    );
+}
+
+
+function notificarProgresoRecalculoTodos(
+    alProgreso,
+    datos
+) {
+
+    if (typeof alProgreso !== "function") {
+        return;
+    }
+
+
+    try {
+
+        alProgreso(datos);
+
+    } catch (error) {
+
+        if (
+            typeof console !== "undefined" &&
+            typeof console.warn === "function"
+        ) {
+            console.warn(
+                "No se pudo notificar el progreso del recálculo conjunto.",
+                error
+            );
+        }
+
+    }
+}
+
+
+function obtenerErrorRecalculoTodos(
+    resultado,
+    motivo
+) {
+
+    if (
+        resultado &&
+        resultado.error
+    ) {
+        return String(
+            resultado.error
+        );
+    }
+
+
+    if (
+        resultado &&
+        resultado.osrm &&
+        resultado.osrm.error
+    ) {
+        return String(
+            resultado.osrm.error
+        );
+    }
+
+
+    if (motivo === "DESCARTADO") {
+        return "Cálculo descartado por un cambio de planificación.";
+    }
+
+
+    if (motivo === "SIN_GEOMETRIA") {
+        return "El cálculo no devolvió una geometría válida.";
+    }
+
+
+    if (motivo === "SIN_TIEMPOS") {
+        return "El cálculo no devolvió horarios válidos.";
+    }
+
+
+    return "No se pudo calcular la ruta.";
+}
+
+
+/*
+ * A-1.3c · marca como cancelados por el usuario todos los vehículos
+ * pendientes desde desdeIndice, sin iniciarlos y sin clasificarlos
+ * como fallidos ni como omitidos.
+ */
+function cancelarPendientesRecalculoTodos(
+    ids,
+    desdeIndice,
+    cancelados,
+    resultados
+) {
+
+    let total = 0;
+
+
+    for (
+        let indice = desdeIndice;
+        indice < ids.length;
+        indice++
+    ) {
+
+        const vehiculoId =
+            ids[indice];
+
+
+        cancelados.push({
+            vehiculoId: vehiculoId,
+            motivo: "CANCELADO_USUARIO"
+        });
+
+
+        resultados.push({
+            vehiculoId: vehiculoId,
+            estado: "CANCELADO",
+            motivo: "CANCELADO_USUARIO",
+            error: null
+        });
+
+
+        total += 1;
+    }
+
+
+    return total;
+}
+
+
+/*
+ * opciones.alProgreso(evento) recibe INICIO, CALCULADO, FALLIDO,
+ * OMITIDO, CANCELADO, CANCELADO_LOTE y FIN. El retorno incluye
+ * calculados, fallidos, omitidos, cancelados y un resumen para que
+ * la interfaz pueda informar del resultado.
+ */
+async function recalcularPlanificacionTodosLosVehiculos(
+    opciones
+) {
+
+    const opcionesSeguras =
+        opciones &&
+        typeof opciones === "object"
+            ? opciones
+            : {};
+
+
+    const alProgreso =
+        opcionesSeguras.alProgreso;
+
+
+    const ids =
+        Object.keys(
+            planificacionDia ||
+            {}
+        );
+
+
+    if (recalculoPlanificacionTodosEnCurso) {
+
+        return {
+            estado: "EN_CURSO",
+            mensaje:
+                "Ya hay un recálculo conjunto en curso.",
+            total: ids.length,
+            calculados: [],
+            fallidos: [],
+            omitidos: [],
+            cancelados: [],
+            resultados: [],
+            resumen:
+                "Recálculo ya en curso"
+        };
+    }
+
+
+    const loteId =
+        ++idRecalculoTodos;
+
+    cancelacionRecalculoTodosId =
+        0;
+
+    recalculoPlanificacionTodosEnCurso =
+        true;
+
+
+    const calculados = [];
+    const fallidos = [];
+    const omitidos = [];
+    const cancelados = [];
+    const resultados = [];
+
+
+    const cerrarPorCancelacion =
+        function(desdeIndice) {
+
+            cancelarPendientesRecalculoTodos(
+                ids,
+                desdeIndice,
+                cancelados,
+                resultados
+            );
+
+
+            notificarProgresoRecalculoTodos(
+                alProgreso,
+                {
+                    fase: "CANCELADO_LOTE",
+                    total: ids.length,
+                    calculados: calculados.length,
+                    fallidos: fallidos.length,
+                    omitidos: omitidos.length,
+                    cancelados: cancelados.length
+                }
+            );
+        };
+
+
+    try {
+
+        for (
+            let indice = 0;
+            indice < ids.length;
+            indice++
+        ) {
+
+            /*
+             * A-1.3c · yield de macrotarea: permite entregar un clic
+             * de cancelación entre vehículos, antes de iniciar el
+             * siguiente y de registrar su controlador.
+             */
+            await new Promise(
+                function(resolve) {
+
+                    setTimeout(
+                        resolve,
+                        0
+                    );
+                }
+            );
+
+
+            if (
+                cancelacionRecalculoTodosId ===
+                loteId
+            ) {
+
+                cerrarPorCancelacion(
+                    indice
+                );
+
+                break;
+            }
+
+
+            const vehiculoId =
+                ids[indice];
+
+
+            const plan =
+                planificacionDia[
+                    vehiculoId
+                ];
+
+
+            const paradas =
+                plan &&
+                Array.isArray(
+                    plan.paradas
+                )
+                    ? plan.paradas
+                    : [];
+
+
+            const progresoBase = {
+                indice: indice + 1,
+                total: ids.length,
+                vehiculoId: vehiculoId
+            };
+
+
+            if (!paradas.length) {
+
+                const omitido = {
+                    vehiculoId: vehiculoId,
+                    motivo: "SIN_PARADAS"
+                };
+
+
+                omitidos.push(
+                    omitido
+                );
+
+
+                resultados.push({
+                    vehiculoId: vehiculoId,
+                    estado: "OMITIDO",
+                    motivo: "SIN_PARADAS",
+                    error: null
+                });
+
+
+                notificarProgresoRecalculoTodos(
+                    alProgreso,
+                    Object.assign(
+                        {},
+                        progresoBase,
+                        {
+                            fase: "OMITIDO",
+                            omitido: omitido,
+                            calculados: calculados.length,
+                            fallidos: fallidos.length,
+                            omitidos: omitidos.length
+                        }
+                    )
+                );
+
+
+                continue;
+            }
+
+
+            notificarProgresoRecalculoTodos(
+                alProgreso,
+                Object.assign(
+                    {},
+                    progresoBase,
+                    {
+                        fase: "INICIO",
+                        calculados: calculados.length,
+                        fallidos: fallidos.length,
+                        omitidos: omitidos.length
+                    }
+                )
+            );
+
+
+            let controladorDelLote =
+                null;
+
+            let resultado;
+
+
+            try {
+
+                resultado =
+                    await recalcularYActualizarPlanificacionVehiculo(
+                        vehiculoId,
+                        {
+                            alRegistrarControlador:
+                                function(controlador) {
+
+                                    controladorDelLote =
+                                        controlador;
+
+                                    controladorLoteActual = {
+                                        loteId: loteId,
+                                        vehiculoId: vehiculoId,
+                                        controlador: controlador
+                                    };
+                                }
+                        }
+                    );
+
+            } catch (error) {
+
+                resultado = {
+                    estado: "ERROR",
+                    error:
+                        error &&
+                        error.message
+                            ? error.message
+                            : "Error al recalcular la ruta."
+                };
+
+            } finally {
+
+                if (
+                    controladorLoteActual &&
+                    controladorLoteActual.loteId === loteId &&
+                    controladorLoteActual.vehiculoId === vehiculoId &&
+                    controladorLoteActual.controlador === controladorDelLote
+                ) {
+
+                    controladorLoteActual =
+                        null;
+                }
+            }
+
+
+            const planActual =
+                planificacionDia[
+                    vehiculoId
+                ] ||
+                null;
+
+
+            const tiemposOk =
+                !!(
+                    resultado &&
+                    resultado.estado === "OK" &&
+                    planActual &&
+                    planActual.calculosTemporales &&
+                    planActual.calculosTemporales.estado === "OK"
+                );
+
+
+            const geometriaOk =
+                !!(
+                    planActual &&
+                    planActual.calculosRuta &&
+                    planActual.calculosRuta.estado === "OK" &&
+                    planActual.calculosRuta.geometriaEstado === "OK"
+                );
+
+
+            const cancelacionSolicitada =
+                cancelacionRecalculoTodosId === loteId;
+
+
+            if (
+                tiemposOk &&
+                geometriaOk
+            ) {
+
+                const calculado = {
+                    vehiculoId: vehiculoId,
+                    paradas: paradas.length,
+                    horaRegresoEstimada:
+                        planActual
+                            .calculosTemporales
+                            .horaRegresoEstimada ||
+                        null
+                };
+
+
+                calculados.push(
+                    calculado
+                );
+
+
+                resultados.push({
+                    vehiculoId: vehiculoId,
+                    estado: "OK",
+                    motivo: null,
+                    error: null
+                });
+
+
+                notificarProgresoRecalculoTodos(
+                    alProgreso,
+                    Object.assign(
+                        {},
+                        progresoBase,
+                        {
+                            fase: "CALCULADO",
+                            calculado: calculado,
+                            calculados: calculados.length,
+                            fallidos: fallidos.length,
+                            omitidos: omitidos.length,
+                            cancelados: cancelados.length
+                        }
+                    )
+                );
+
+
+                /*
+                 * A-1.3c · si el resultado llegó bien justo cuando se
+                 * solicitó cancelar, se conserva como completado y
+                 * solo se cancelan los pendientes.
+                 */
+                if (cancelacionSolicitada) {
+
+                    cerrarPorCancelacion(
+                        indice + 1
+                    );
+
+                    break;
+                }
+
+
+                continue;
+            }
+
+
+            /*
+             * A-1.3c · si el usuario pidió cancelar el lote y este
+             * vehículo no llegó a completarse, se cuenta como
+             * cancelado por el usuario (no como fallido ni omitido)
+             * y los pendientes tampoco se inician.
+             */
+            if (cancelacionSolicitada) {
+
+                const canceladoActual = {
+                    vehiculoId: vehiculoId,
+                    motivo: "CANCELADO_USUARIO"
+                };
+
+
+                cancelados.push(
+                    canceladoActual
+                );
+
+
+                resultados.push({
+                    vehiculoId: vehiculoId,
+                    estado: "CANCELADO",
+                    motivo: "CANCELADO_USUARIO",
+                    error: null
+                });
+
+
+                notificarProgresoRecalculoTodos(
+                    alProgreso,
+                    Object.assign(
+                        {},
+                        progresoBase,
+                        {
+                            fase: "CANCELADO",
+                            cancelado: canceladoActual,
+                            calculados: calculados.length,
+                            fallidos: fallidos.length,
+                            omitidos: omitidos.length,
+                            cancelados: cancelados.length
+                        }
+                    )
+                );
+
+
+                cerrarPorCancelacion(
+                    indice + 1
+                );
+
+                break;
+            }
+
+
+            /*
+             * A-1.3b/A-1.3c · una cancelación individual o una
+             * invalidación estructural no son fallos del cálculo:
+             * la operación que las provocó lanzará su propio
+             * recálculo. Se informan como omitidas, nunca como
+             * vehículo fallido ni como ERROR, y el lote continúa.
+             */
+            if (
+                resultado &&
+                (
+                    resultado.estado === "CANCELADO" ||
+                    resultado.estado === "DESCARTADO"
+                )
+            ) {
+
+                const motivoOmitido =
+                    resultado.estado === "CANCELADO"
+                        ? "CANCELADO"
+                        : "DESCARTADO";
+
+
+                const omitidoIndividual = {
+                    vehiculoId: vehiculoId,
+                    motivo: motivoOmitido
+                };
+
+
+                omitidos.push(
+                    omitidoIndividual
+                );
+
+
+                resultados.push({
+                    vehiculoId: vehiculoId,
+                    estado: "OMITIDO",
+                    motivo: motivoOmitido,
+                    error: null
+                });
+
+
+                notificarProgresoRecalculoTodos(
+                    alProgreso,
+                    Object.assign(
+                        {},
+                        progresoBase,
+                        {
+                            fase: "OMITIDO",
+                            omitido: omitidoIndividual,
+                            calculados: calculados.length,
+                            fallidos: fallidos.length,
+                            omitidos: omitidos.length,
+                            cancelados: cancelados.length
+                        }
+                    )
+                );
+
+
+                continue;
+            }
+
+
+            let motivo =
+                "ERROR";
+
+
+            if (
+                resultado &&
+                resultado.estado === "DESCARTADO"
+            ) {
+
+                motivo = "DESCARTADO";
+
+            } else if (!geometriaOk) {
+
+                motivo = "SIN_GEOMETRIA";
+
+            } else if (!tiemposOk) {
+
+                motivo = "SIN_TIEMPOS";
+
+            }
+
+
+            const fallido = {
+                vehiculoId: vehiculoId,
+                motivo: motivo,
+                error:
+                    obtenerErrorRecalculoTodos(
+                        resultado,
+                        motivo
+                    )
+            };
+
+
+            fallidos.push(
+                fallido
+            );
+
+
+            resultados.push({
+                vehiculoId: vehiculoId,
+                estado: "FALLIDO",
+                motivo: motivo,
+                error: fallido.error
+            });
+
+
+            notificarProgresoRecalculoTodos(
+                alProgreso,
+                Object.assign(
+                    {},
+                    progresoBase,
+                    {
+                        fase: "FALLIDO",
+                        fallido: fallido,
+                        calculados: calculados.length,
+                        fallidos: fallidos.length,
+                        omitidos: omitidos.length
+                    }
+                )
+            );
+        }
+
+
+        /*
+         * La selección no se modifica: renderizarPlanificacion conserva
+         * el vehículo seleccionado si su plan sigue existiendo.
+         */
+        if (
+            typeof renderizarPlanificacion ===
+            "function"
+        ) {
+            renderizarPlanificacion();
+        }
+
+
+        if (
+            typeof dibujarRutas ===
+            "function"
+        ) {
+            dibujarRutas();
+        }
+
+
+        let estado =
+            "SIN_CALCULOS";
+
+
+        if (calculados.length > 0) {
+
+            if (fallidos.length > 0) {
+
+                estado = "PARCIAL";
+
+            } else if (cancelados.length > 0) {
+
+                estado = "CANCELADO_PARCIAL";
+
+            } else {
+
+                estado = "OK";
+            }
+
+        } else if (fallidos.length > 0) {
+
+            /*
+             * A-1.3c · si coexisten errores reales y cancelaciones,
+             * el estado no oculta los errores; el resumen conserva
+             * ambos recuentos.
+             */
+            estado = "ERROR";
+
+        } else if (cancelados.length > 0) {
+
+            estado = "CANCELADO";
+        }
+
+
+        const resumen =
+            crearResumenRecalculoTodos(
+                calculados,
+                fallidos,
+                omitidos,
+                cancelados
+            );
+
+
+        notificarProgresoRecalculoTodos(
+            alProgreso,
+            {
+                fase: "FIN",
+                total: ids.length,
+                estado: estado,
+                calculados: calculados.length,
+                fallidos: fallidos.length,
+                omitidos: omitidos.length,
+                cancelados: cancelados.length,
+                resumen: resumen
+            }
+        );
+
+
+        return {
+            estado: estado,
+            total: ids.length,
+            calculados: calculados,
+            fallidos: fallidos,
+            omitidos: omitidos,
+            cancelados: cancelados,
+            resultados: resultados,
+            resumen: resumen
+        };
+
+    } finally {
+
+        if (idRecalculoTodos === loteId) {
+
+            recalculoPlanificacionTodosEnCurso =
+                false;
+
+            controladorLoteActual =
+                null;
+        }
+
+    }
+}
+
+
+if (typeof window !== "undefined") {
+    window.recalcularPlanificacionTodosLosVehiculos =
+        recalcularPlanificacionTodosLosVehiculos;
+}
+
+if (typeof globalThis !== "undefined") {
+    globalThis.recalcularPlanificacionTodosLosVehiculos =
+        recalcularPlanificacionTodosLosVehiculos;
+}
+
 /* ============================================================
    RESUMEN
 ============================================================ */
@@ -7091,6 +10832,13 @@ function renderizarPlanificacion() {
 
 
     actualizarResumenPlanificacion();
+
+
+    /*
+     * B5 · el botón «Confirmar rutas» refleja el estado real de
+     * las confirmaciones en cada render.
+     */
+    actualizarBotonConfirmarRutas();
 
 
     const planes =
@@ -7586,6 +11334,25 @@ function crearDetalleVehiculoPlan(
             : textoSinCalculo;
 
 
+    /*
+     * A-4 · distancia total (solo lectura). Sin cálculo válido
+     * se muestra "No disponible"; no se inventa ningún valor.
+     */
+    const textoDistancia =
+        tiemposValidos &&
+        Number.isFinite(
+            Number(
+                plan.calculosTemporales
+                    .distanciaTotalMetros
+            )
+        )
+            ? formatearDistanciaLegible(
+                plan.calculosTemporales
+                    .distanciaTotalMetros
+            )
+            : "No disponible";
+
+
     const textoTotal =
         tiemposValidos
             ? formatearDuracionLegible(
@@ -7721,6 +11488,11 @@ function crearDetalleVehiculoPlan(
 
 
                     ${crearAvisoCoherenciaPlan(plan)}
+
+
+                    <!-- B6 · ESTADO DE CONFIRMACIÓN Y DESCONFIRMAR -->
+
+                    ${crearBloqueConfirmacionPlan(plan)}
 
 
                     <!-- RUTA ACTIVA -->
@@ -7931,6 +11703,24 @@ function crearDetalleVehiculoPlan(
                                 <span>
                                     ${escaparHTML(
                                         textoTotal
+                                    )}
+                                </span>
+
+                            </div>
+
+
+                            <div
+                                class="campo-hora-plan"
+                            >
+
+                                <label>
+                                    Distancia
+                                </label>
+
+
+                                <span>
+                                    ${escaparHTML(
+                                        textoDistancia
                                     )}
                                 </span>
 
@@ -8291,8 +12081,30 @@ function crearDetalleVehiculoPlan(
                                 )
                             "
                         >
-                            ↕ Optimizar / recalcular
+                            ↕ Optimizar orden de paradas
                         </button>
+
+                        ${
+                            totalParadas > 0
+                                ? `
+                        <button
+                            type="button"
+                            class="boton-secundario"
+                            onclick="
+                                mostrarAlternativasRuta(
+                                    '${escaparHTML(
+                                        String(
+                                            vehiculoId
+                                        )
+                                    )}'
+                                )
+                            "
+                        >
+                            🧭 Buscar rutas alternativas
+                        </button>
+                                `
+                                : ""
+                        }
 
                     </div>
 
@@ -8537,7 +12349,7 @@ function mostrarOpcionesAvisosParada(
 
 
     const avisos =
-        obtenerAvisosPendientes();
+        obtenerAvisosDisponiblesParaPlan();
 
 
     const existente =
@@ -8961,11 +12773,6 @@ function buscarDireccionParaParada(
     cerrarMenusAnadirParada();
 
 
-    alert(
-        "La búsqueda de dirección se integrará con el buscador del mapa."
-    );
-
-
     if (
         typeof window.abrirBuscadorDireccion ===
         "function"
@@ -8982,11 +12789,58 @@ function buscarDireccionParaParada(
    PARADA DESDE MAPA
 ============================================================ */
 
-function crearParadaDesdeMapa(
+/**
+ * Crea una parada de tipo MAPA a partir de unas coordenadas y
+ * aplica todos los efectos comunes: inserción, orden, autosave,
+ * renderizado y recálculo de la ruta del vehículo.
+ *
+ * Es la única implementación del alta manual por coordenadas;
+ * crearParadaDesdeMapa() delega aquí sin opciones.
+ *
+ * Sin opciones, el resultado es idéntico al alta manual desde
+ * el mapa: id MAPA-<lat5>-<lng5>, nombre
+ * "Punto en mapa · lat5, lng5" y origen "MAPA".
+ *
+ * @param {string} vehiculoId
+ * @param {number} lat
+ * @param {number} lng
+ * @param {Object} [opciones]
+ * @param {string} [opciones.id]     id de la parada; por defecto
+ *                                   MAPA-<lat5>-<lng5>.
+ * @param {string} [opciones.nombre] nombre visible; por defecto
+ *                                   "Punto en mapa · lat5, lng5".
+ * @param {string} [opciones.origen] marca de origen; por defecto
+ *                                   "MAPA".
+ * @returns {boolean} true si la parada se ha creado.
+ */
+
+function crearParadaDesdeCoordenadas(
     vehiculoId,
     lat,
-    lng
+    lng,
+    opciones
 ) {
+
+    /*
+     * B4 · alta de parada bloqueada en rutas confirmadas.
+     */
+    if (
+        bloquearModificacionPlan(
+            planificacionDia[vehiculoId],
+            "crear_parada"
+        )
+    ) {
+
+        return {
+            ok: false,
+            motivo: "BLOQUEO_CONFIRMADA"
+        };
+    }
+
+
+    const opcionesParada =
+        opciones || {};
+
 
     const plan =
         planificacionDia[
@@ -9030,13 +12884,29 @@ function crearParadaDesdeMapa(
         Number(lng);
 
 
+    const id =
+        opcionesParada.id
+            ? String(opcionesParada.id)
+            : `MAPA-${latitud.toFixed(5)}-${longitud.toFixed(5)}`;
+
+
+    const nombre =
+        opcionesParada.nombre
+            ? String(opcionesParada.nombre)
+            : `Punto en mapa · ${latitud.toFixed(5)}, ${longitud.toFixed(5)}`;
+
+
+    const origen =
+        opcionesParada.origen
+            ? String(opcionesParada.origen)
+            : "MAPA";
+
+
     plan.paradas.push({
-        id:
-            `MAPA-${latitud.toFixed(5)}-${longitud.toFixed(5)}`,
+        id: id,
         tipo: "MAPA",
-        origen: "MAPA",
-        nombre:
-            `Punto en mapa · ${latitud.toFixed(5)}, ${longitud.toFixed(5)}`,
+        origen: origen,
+        nombre: nombre,
         lat: latitud,
         lng: longitud,
         estado: "PLANIFICADO"
@@ -9086,6 +12956,33 @@ function crearParadaDesdeMapa(
 }
 
 
+/**
+ * Alta manual de una parada seleccionando un punto en el mapa.
+ *
+ * Delega en crearParadaDesdeCoordenadas() sin opciones, de modo
+ * que conserva exactamente el id, el nombre, el origen y todos
+ * los efectos que tenía cuando era autónoma.
+ *
+ * @param {string} vehiculoId
+ * @param {number} lat
+ * @param {number} lng
+ * @returns {boolean}
+ */
+
+function crearParadaDesdeMapa(
+    vehiculoId,
+    lat,
+    lng
+) {
+
+    return crearParadaDesdeCoordenadas(
+        vehiculoId,
+        lat,
+        lng
+    );
+}
+
+
 /* ============================================================
 AÑADIR PARADA SELECCIONADA
 ============================================================ */
@@ -9099,6 +12996,14 @@ const plan =
          vehiculoId
      ];
  if (!plan) {
+     return;
+ }
+ if (
+     bloquearModificacionPlan(
+         plan,
+         "anadir_parada"
+     )
+ ) {
      return;
  }
  if (!elementoId) {
@@ -9248,6 +13153,37 @@ const plan =
 ============================================================ */
 
 /**
+ * Indica si una parada se ha creado desde el buscador de
+ * direcciones durante esta misma sesión.
+ *
+ * "origen" es un dato de sesión: no forma parte del payload
+ * que se envía al backend (construirPayloadPlanificacion()
+ * solo copia orden, tipo, avisoId, puntoId, nombre, estado,
+ * lat y lng). Tras recargar, la parada se comporta como una
+ * ubicación normal.
+ *
+ * @param {Object} parada
+ * @returns {boolean}
+ */
+
+function esParadaOrigenPhoton(parada) {
+
+    if (!parada) {
+
+        return false;
+    }
+
+
+    return (
+        String(
+            parada.origen || ""
+        ).toUpperCase() ===
+        "PHOTON"
+    );
+}
+
+
+/**
  * Determina el título y la información secundaria que debe
  * mostrar la ficha de una parada en "RUTA PROPUESTA".
  *
@@ -9256,7 +13192,9 @@ const plan =
  * ambigua.
  *
  * Reglas:
- *  - MAPA:  secundaria fija "Punto creado en mapa".
+ *  - MAPA:  secundaria fija "Ubicación"; "Dirección (Photon)"
+ *           solo si la parada se creó en esta sesión desde el
+ *           buscador de direcciones (origen de sesión).
  *  - PUNTO: "Punto habitual · municipio", usando el municipio
  *           de la parada o recuperándolo de forma segura por
  *           puntoId (nunca por nombre).
@@ -9298,7 +13236,9 @@ function obtenerInfoParada(parada) {
 
         return {
             titulo,
-            secundaria: "Punto creado en mapa"
+            secundaria: esParadaOrigenPhoton(parada)
+                ? "Dirección (Photon)"
+                : "Ubicación"
         };
     }
 
@@ -9561,6 +13501,10 @@ function crearParadaHTML(
         tipo === "AVISO";
 
 
+    const esPhoton =
+        esParadaOrigenPhoton(parada);
+
+
     const esMapa =
         tipo === "MAPA";
 
@@ -9637,6 +13581,44 @@ function crearParadaHTML(
     }
 
 
+    /*
+     * A-4 · hora estimada de llegada de esta parada. Solo se
+     * muestra si el cálculo temporal está en estado OK y existe
+     * un cálculo para la posición de la parada.
+     */
+    const calculosTemporales =
+        plan.calculosTemporales;
+
+
+    const calculoParada =
+        calculosTemporales &&
+        calculosTemporales.estado ===
+            "OK" &&
+        Array.isArray(
+            calculosTemporales.paradas
+        )
+            ? calculosTemporales.paradas[index]
+            : null;
+
+
+    const horaLlegadaParada =
+        calculoParada &&
+        typeof calculoParada.horaLlegada ===
+            "string" &&
+        calculoParada.horaLlegada.indexOf(
+            ":"
+        ) >= 0
+            ? calculoParada.horaLlegada
+            : null;
+
+
+    const textoHoraLlegada =
+        horaLlegadaParada
+            ? "Llegada estimada: " +
+              horaLlegadaParada
+            : "Llegada estimada: No disponible";
+
+
     return `
 
         <div
@@ -9672,7 +13654,9 @@ function crearParadaHTML(
                 ${
                     esAviso
                         ? "🔔"
-                        : "📍"
+                        : esPhoton
+                            ? "🔎"
+                            : "📍"
                 }
             </div>
 
@@ -9716,6 +13700,22 @@ function crearParadaHTML(
                 >
                     ${textoEstadoParada(
                         estado
+                    )}
+                </span>
+
+
+                <span
+                    class="hora-llegada-parada"
+                    style="
+                        display:block;
+                        margin-top:2px;
+                        font-size:11px;
+                        font-weight:600;
+                        opacity:0.9;
+                    "
+                >
+                    ${escaparHTML(
+                        textoHoraLlegada
                     )}
                 </span>
 
@@ -9901,6 +13901,20 @@ function editarNombreParada(
         planificacionDia[
             vehiculoId
         ];
+
+
+    /*
+     * B4 · modificar una parada (nombre) es contenido confirmado.
+     */
+    if (
+        bloquearModificacionPlan(
+            plan,
+            "editar_parada"
+        )
+    ) {
+
+        return false;
+    }
 
 
     if (
@@ -10113,6 +14127,22 @@ function eliminarParada(
     }
 
 
+    /*
+     * B4 · la baja se comprueba ANTES de tocar la parada y antes
+     * de devolver el aviso a la cola: una ruta confirmada no
+     * cambia ni sus paradas ni el estado de sus avisos.
+     */
+    if (
+        bloquearModificacionPlan(
+            plan,
+            "eliminar_parada"
+        )
+    ) {
+
+        return;
+    }
+
+
     const parada =
         plan.paradas[
             index
@@ -10287,6 +14317,16 @@ function invalidarCalculosPlanificacion(
         ] === plan
     ) {
 
+        /*
+         * A-1.3b · el cambio estructural invalida el cálculo en
+         * vuelo de ESTE plan: se aborta su petición OSRM antes
+         * de subir la versión. Nunca se tocan otros vehículos.
+         */
+        cancelarCalculoOSRM(
+            String(plan.vehiculoId)
+        );
+
+
         versionesRecalculoPlanificacion[
             String(plan.vehiculoId)
         ] =
@@ -10324,6 +14364,20 @@ function subirParada(
         planificacionDia[
             vehiculoId
         ];
+
+
+    /*
+     * B4 · el orden de las paradas es contenido confirmado.
+     */
+    if (
+        bloquearModificacionPlan(
+            plan,
+            "subir_parada"
+        )
+    ) {
+
+        return false;
+    }
 
 
     if (
@@ -10398,6 +14452,20 @@ function bajarParada(
         planificacionDia[
             vehiculoId
         ];
+
+
+    /*
+     * B4 · el orden de las paradas es contenido confirmado.
+     */
+    if (
+        bloquearModificacionPlan(
+            plan,
+            "bajar_parada"
+        )
+    ) {
+
+        return false;
+    }
 
 
     if (
@@ -10494,7 +14562,1099 @@ function actualizarOrdenes(
 }
 
 
-function reordenarParadas(
+/* ============================================================
+   OPTIMIZACIÓN DE RUTA
+============================================================ */
+
+/* El punto CRF se resuelve siempre desde la configuración centralizada. */
+
+
+function informarOptimizacionRuta(
+    tipo,
+    texto
+) {
+
+    try {
+
+        if (
+            typeof mostrarNotificacionAviso ===
+            "function"
+        ) {
+
+            mostrarNotificacionAviso(
+                tipo,
+                texto
+            );
+
+            return;
+        }
+
+
+        if (typeof alert === "function") {
+
+            alert(texto);
+        }
+
+    } catch (error) {
+
+        if (
+            typeof console !== "undefined" &&
+            typeof console.warn === "function"
+        ) {
+
+            console.warn(
+                "No se pudo mostrar el aviso de optimización.",
+                error
+            );
+        }
+    }
+}
+
+
+/*
+ * A-4 · Distancia legible. Solo presentación: no recalcula
+ * nada. 850 -> "850 m" · 2450 -> "2.5 km".
+ */
+function formatearDistanciaLegible(
+    metros
+) {
+
+    var valor =
+        Number(metros);
+
+
+    if (
+        metros === null ||
+        metros === undefined ||
+        metros === "" ||
+        !Number.isFinite(valor) ||
+        valor < 0
+    ) {
+
+        return "No disponible";
+    }
+
+
+    if (valor < 1000) {
+
+        return Math.round(valor) + " m";
+    }
+
+
+    return (
+        valor / 1000
+    ).toFixed(1) + " km";
+}
+
+
+function formatearDistanciaOptimizacion(
+    metros
+) {
+
+    const valor =
+        Number(metros);
+
+
+    if (!Number.isFinite(valor)) {
+
+        return "—";
+    }
+
+
+    return (
+        (valor / 1000).toFixed(2) +
+        " km"
+    );
+}
+
+
+function formatearDuracionOptimizacion(
+    segundos
+) {
+
+    const valor =
+        Number(segundos);
+
+
+    if (!Number.isFinite(valor)) {
+
+        return "—";
+    }
+
+
+    const minutosTotales =
+        Math.max(
+            0,
+            Math.round(valor / 60)
+        );
+
+
+    const horas =
+        Math.floor(
+            minutosTotales / 60
+        );
+
+
+    const minutos =
+        minutosTotales % 60;
+
+
+    return horas > 0
+        ? horas + " h " + minutos + " min"
+        : minutos + " min";
+}
+
+
+function obtenerResumenMetricasOptimizacion(
+    metricas
+) {
+
+    return (
+        "Distancia: " +
+        formatearDistanciaOptimizacion(
+            metricas.distanciaMetros
+        ) +
+        " · Duración de conducción: " +
+        formatearDuracionOptimizacion(
+            metricas.duracionSegundos
+        )
+    );
+}
+
+
+function formatearOrdenParadasOptimizacion(
+    paradas
+) {
+
+    return paradas.map(
+        (
+            parada,
+            indice
+        ) => {
+
+            const info =
+                typeof obtenerInfoParada ===
+                "function"
+                    ? obtenerInfoParada(parada)
+                    : null;
+
+
+            const titulo =
+                info &&
+                info.titulo
+                    ? info.titulo
+                    : (
+                        parada &&
+                        parada.nombre
+                    ) || "Parada sin nombre";
+
+
+            const avisoId =
+                parada &&
+                (
+                    parada.avisoId ||
+                    parada.id_aviso ||
+                    parada.idAviso
+                );
+
+
+            return (
+                (indice + 1) +
+                ". " +
+                (
+                    avisoId
+                        ? "#" + avisoId + " · "
+                        : ""
+                ) +
+                titulo
+            );
+        }
+    ).join("\n");
+}
+
+
+function obtenerCoordenadasOptimizacion(
+    paradas
+) {
+
+    return paradas.map(
+        (
+            parada,
+            indice
+        ) => {
+
+            const lat =
+                obtenerLat(parada);
+
+            const lng =
+                obtenerLng(parada);
+
+
+            if (
+                !Number.isFinite(lat) ||
+                !Number.isFinite(lng) ||
+                Math.abs(lat) > 90 ||
+                Math.abs(lng) > 180
+            ) {
+
+                throw new Error(
+                    "La parada " +
+                    (indice + 1) +
+                    " no tiene coordenadas válidas."
+                );
+            }
+
+
+            return {
+                lat,
+                lng
+            };
+        }
+    );
+}
+
+
+function calcularDistanciaRutaOptimizacion(
+    orden,
+    coordenadas,
+    origen
+) {
+
+    if (!Array.isArray(orden) || orden.length === 0) {
+
+        return 0;
+    }
+
+
+    let total =
+        calcularDistanciaKm(
+            origen.lat,
+            origen.lng,
+            coordenadas[orden[0]].lat,
+            coordenadas[orden[0]].lng
+        );
+
+
+    for (
+        let i = 0;
+        i < orden.length - 1;
+        i++
+    ) {
+
+        total +=
+            calcularDistanciaKm(
+                coordenadas[orden[i]].lat,
+                coordenadas[orden[i]].lng,
+                coordenadas[orden[i + 1]].lat,
+                coordenadas[orden[i + 1]].lng
+            );
+    }
+
+
+    const ultima =
+        coordenadas[
+            orden[orden.length - 1]
+        ];
+
+
+    total +=
+        calcularDistanciaKm(
+            ultima.lat,
+            ultima.lng,
+            origen.lat,
+            origen.lng
+        );
+
+
+    return total;
+}
+
+
+function calcularOrdenOptimizadoParadas(
+    paradas
+) {
+
+    const indices =
+        paradas.map(
+            (
+                _parada,
+                indice
+            ) => indice
+        );
+
+
+    if (indices.length < 2) {
+
+        return indices;
+    }
+
+
+    const coordenadas =
+        obtenerCoordenadasOptimizacion(
+            paradas
+        );
+
+    const origen =
+        obtenerPuntoCRF('salida');
+
+
+    /* Vecino más cercano desde el CRF. */
+    const pendientes =
+        indices.slice();
+
+    let orden = [];
+
+    let actual =
+        origen;
+
+
+    while (pendientes.length > 0) {
+
+        let mejorPosicion = 0;
+        let mejorDistancia = Infinity;
+
+
+        for (
+            let posicion = 0;
+            posicion < pendientes.length;
+            posicion++
+        ) {
+
+            const indice =
+                pendientes[posicion];
+
+            const distancia =
+                calcularDistanciaKm(
+                    actual.lat,
+                    actual.lng,
+                    coordenadas[indice].lat,
+                    coordenadas[indice].lng
+                );
+
+
+            if (distancia < mejorDistancia) {
+
+                mejorDistancia =
+                    distancia;
+
+                mejorPosicion =
+                    posicion;
+            }
+        }
+
+
+        const indiceElegido =
+            pendientes.splice(
+                mejorPosicion,
+                1
+            )[0];
+
+
+        orden.push(
+            indiceElegido
+        );
+
+
+        actual =
+            coordenadas[indiceElegido];
+    }
+
+
+    /* Mejora 2-opt sobre el orden anterior. */
+    let mejorDistancia =
+        calcularDistanciaRutaOptimizacion(
+            orden,
+            coordenadas,
+            origen
+        );
+
+    let mejorado = true;
+    let iteraciones = 0;
+
+    const maxIteraciones =
+        Math.max(
+            10,
+            orden.length * 3
+        );
+
+
+    while (
+        mejorado &&
+        iteraciones < maxIteraciones
+    ) {
+
+        mejorado = false;
+        iteraciones++;
+
+
+        for (
+            let i = 0;
+            i < orden.length - 1;
+            i++
+        ) {
+
+            for (
+                let j = i + 1;
+                j < orden.length;
+                j++
+            ) {
+
+                const candidato =
+                    orden
+                        .slice(0, i + 1)
+                        .concat(
+                            orden
+                                .slice(i + 1, j + 1)
+                                .reverse()
+                        )
+                        .concat(
+                            orden.slice(j + 1)
+                        );
+
+
+                const distanciaCandidato =
+                    calcularDistanciaRutaOptimizacion(
+                        candidato,
+                        coordenadas,
+                        origen
+                    );
+
+
+                if (
+                    distanciaCandidato + 1e-9 <
+                    mejorDistancia
+                ) {
+
+                    orden = candidato;
+                    mejorDistancia = distanciaCandidato;
+                    mejorado = true;
+                }
+            }
+        }
+    }
+
+
+    return orden;
+}
+
+
+function mismaOrdenParadasOptimizacion(
+    primera,
+    segunda
+) {
+
+    if (
+        !Array.isArray(primera) ||
+        !Array.isArray(segunda) ||
+        primera.length !== segunda.length
+    ) {
+
+        return false;
+    }
+
+
+    for (
+        let i = 0;
+        i < primera.length;
+        i++
+    ) {
+
+        if (primera[i] !== segunda[i]) {
+
+            return false;
+        }
+    }
+
+
+    return true;
+}
+
+
+function validarParadasOptimizacion(
+    originales,
+    candidatas
+) {
+
+    if (
+        !Array.isArray(originales) ||
+        !Array.isArray(candidatas) ||
+        originales.length !== candidatas.length
+    ) {
+
+        return false;
+    }
+
+
+    const restantes =
+        originales.slice();
+
+
+    for (const parada of candidatas) {
+
+        const posicion =
+            restantes.indexOf(parada);
+
+
+        if (posicion === -1) {
+
+            return false;
+        }
+
+
+        restantes.splice(
+            posicion,
+            1
+        );
+    }
+
+
+    return restantes.length === 0;
+}
+
+
+function construirPuntosRutaOptimizacion(
+    paradas
+) {
+
+    const coordenadas =
+        obtenerCoordenadasOptimizacion(
+            paradas
+        );
+
+
+    return [
+        obtenerPuntoCRF('salida'),
+        ...coordenadas,
+        obtenerPuntoCRF('regreso')
+    ];
+}
+
+
+async function calcularMetricasRutaOSRM(
+    paradas
+) {
+
+    const motor =
+        typeof obtenerRutaOSRM ===
+        "function"
+            ? obtenerRutaOSRM
+            : (
+                typeof window !== "undefined" &&
+                typeof window.obtenerRutaOSRM ===
+                "function"
+                    ? window.obtenerRutaOSRM
+                    : null
+            );
+
+
+    if (typeof motor !== "function") {
+
+        throw new Error(
+            "El motor OSRM no está disponible."
+        );
+    }
+
+
+    const puntos =
+        construirPuntosRutaOptimizacion(
+            paradas
+        );
+
+
+    let distanciaMetros = 0;
+    let duracionSegundos = 0;
+
+
+    for (
+        let i = 0;
+        i < puntos.length - 1;
+        i++
+    ) {
+
+        const resultado =
+            await motor(
+                puntos[i],
+                puntos[i + 1]
+            );
+
+
+        const distancia =
+            Number(
+                resultado &&
+                resultado.distanciaMetros
+            );
+
+        const duracion =
+            Number(
+                resultado &&
+                resultado.duracionSegundos
+            );
+
+
+        if (
+            !Number.isFinite(distancia) ||
+            !Number.isFinite(duracion)
+        ) {
+
+            throw new Error(
+                "OSRM devolvió un tramo sin distancia o duración válidas."
+            );
+        }
+
+
+        distanciaMetros += distancia;
+        duracionSegundos += duracion;
+    }
+
+
+    return {
+        distanciaMetros,
+        duracionSegundos
+    };
+}
+
+
+function obtenerMetricasRutaActual(
+    plan,
+    paradas
+) {
+
+    const calculos =
+        plan &&
+        plan.calculosRuta;
+
+
+    if (
+        !calculos ||
+        calculos.estado !== "OK" ||
+        !Array.isArray(calculos.tramos) ||
+        calculos.tramos.length !== paradas.length + 1
+    ) {
+
+        return null;
+    }
+
+
+    const puntos =
+        construirPuntosRutaOptimizacion(
+            paradas
+        );
+
+
+    let distanciaMetros = 0;
+    let duracionSegundos = 0;
+
+
+    for (
+        let i = 0;
+        i < calculos.tramos.length;
+        i++
+    ) {
+
+        const tramo =
+            calculos.tramos[i];
+
+
+        if (
+            !tramo ||
+            tramo.estado !== "OK" ||
+            !tramo.origen ||
+            !tramo.destino
+        ) {
+
+            return null;
+        }
+
+
+        const distancia =
+            Number(
+                tramo.distanciaMetros
+            );
+
+        const duracion =
+            Number(
+                tramo.duracionSegundos
+            );
+
+
+        if (
+            !Number.isFinite(distancia) ||
+            !Number.isFinite(duracion)
+        ) {
+
+            return null;
+        }
+
+
+        const mismoOrigen =
+            Math.abs(
+                Number(tramo.origen.lat) -
+                puntos[i].lat
+            ) < 1e-6 &&
+            Math.abs(
+                Number(tramo.origen.lng) -
+                puntos[i].lng
+            ) < 1e-6;
+
+
+        const mismoDestino =
+            Math.abs(
+                Number(tramo.destino.lat) -
+                puntos[i + 1].lat
+            ) < 1e-6 &&
+            Math.abs(
+                Number(tramo.destino.lng) -
+                puntos[i + 1].lng
+            ) < 1e-6;
+
+
+        if (!mismoOrigen || !mismoDestino) {
+
+            return null;
+        }
+
+
+        distanciaMetros += distancia;
+        duracionSegundos += duracion;
+    }
+
+
+    return {
+        distanciaMetros,
+        duracionSegundos
+    };
+}
+
+
+function mostrarDialogoComparacionOptimizacion(
+    vehiculoId,
+    paradasOriginales,
+    paradasOptimizadas,
+    metricasOriginal,
+    metricasOptimizada
+) {
+
+    return new Promise(
+        resolve => {
+
+            if (
+                typeof document === "undefined" ||
+                !document.body
+            ) {
+
+                resolve(false);
+
+                return;
+            }
+
+
+            const fondo =
+                document.createElement("div");
+
+            fondo.id =
+                "dialogo-optimizacion-ruta";
+
+            fondo.setAttribute(
+                "role",
+                "dialog"
+            );
+
+            fondo.setAttribute(
+                "aria-modal",
+                "true"
+            );
+
+            fondo.style.cssText =
+                "position:fixed;inset:0;z-index:10004;" +
+                "background:rgba(0,0,0,0.65);display:flex;" +
+                "align-items:center;justify-content:center;padding:16px;";
+
+
+            const panel =
+                document.createElement("div");
+
+            panel.style.cssText =
+                "background:#fff;color:#222;max-width:680px;width:100%;" +
+                "max-height:85vh;overflow:auto;border-radius:12px;" +
+                "padding:20px;box-shadow:0 10px 30px rgba(0,0,0,0.35);";
+
+
+            const titulo =
+                document.createElement("h2");
+
+            titulo.textContent =
+                "Comparación de ruta · " +
+                String(vehiculoId);
+
+            titulo.style.cssText =
+                "margin:0 0 12px 0;font-size:1.25rem;";
+
+
+            const intro =
+                document.createElement("p");
+
+            intro.textContent =
+                "Se ha calculado una propuesta con OSRM. " +
+                "La ruta original no se ha modificado.";
+
+            intro.style.cssText =
+                "margin:0 0 12px 0;line-height:1.45;";
+
+
+            const resumen =
+                document.createElement("pre");
+
+            resumen.textContent =
+                "RUTA ORIGINAL\n" +
+                obtenerResumenMetricasOptimizacion(
+                    metricasOriginal
+                ) +
+                "\n\nRUTA OPTIMIZADA\n" +
+                obtenerResumenMetricasOptimizacion(
+                    metricasOptimizada
+                );
+
+            resumen.style.cssText =
+                "background:#f4f6f8;border:1px solid #d9dee3;" +
+                "border-radius:8px;padding:12px;margin:0 0 12px 0;" +
+                "white-space:pre-wrap;font-family:inherit;line-height:1.5;";
+
+
+            const advertencia =
+                document.createElement("p");
+
+            const avisos = [];
+
+
+            if (
+                metricasOptimizada.distanciaMetros >
+                metricasOriginal.distanciaMetros + 1
+            ) {
+
+                avisos.push(
+                    "La distancia empeora respecto a la ruta original."
+                );
+            }
+
+
+            if (
+                metricasOptimizada.duracionSegundos >
+                metricasOriginal.duracionSegundos + 1
+            ) {
+
+                avisos.push(
+                    "La duración empeora respecto a la ruta original."
+                );
+            }
+
+
+            advertencia.textContent =
+                avisos.join(" ");
+
+            advertencia.style.cssText =
+                "margin:0 0 12px 0;color:#b45309;font-weight:600;" +
+                "line-height:1.45;";
+
+
+            if (avisos.length === 0) {
+
+                advertencia.style.display =
+                    "none";
+            }
+
+
+            const tituloOrden =
+                document.createElement("h3");
+
+            tituloOrden.textContent =
+                "Orden de paradas";
+
+            tituloOrden.style.cssText =
+                "margin:0 0 8px 0;font-size:1rem;";
+
+
+            const orden =
+                document.createElement("pre");
+
+            orden.textContent =
+                "ORIGINAL\n" +
+                formatearOrdenParadasOptimizacion(
+                    paradasOriginales
+                ) +
+                "\n\nOPTIMIZADO\n" +
+                formatearOrdenParadasOptimizacion(
+                    paradasOptimizadas
+                );
+
+            orden.style.cssText =
+                "background:#fbfbfc;border:1px solid #e1e5e9;" +
+                "border-radius:8px;padding:12px;margin:0 0 16px 0;" +
+                "white-space:pre-wrap;font-family:inherit;line-height:1.5;";
+
+
+            const acciones =
+                document.createElement("div");
+
+            acciones.style.cssText =
+                "display:flex;gap:10px;justify-content:flex-end;" +
+                "flex-wrap:wrap;";
+
+
+            const botonCancelar =
+                document.createElement("button");
+
+            botonCancelar.type =
+                "button";
+
+            botonCancelar.textContent =
+                "Conservar ruta original";
+
+            botonCancelar.style.cssText =
+                "background:#eef1f4;color:#263238;border:1px solid #c7ced4;" +
+                "border-radius:8px;padding:10px 14px;font-weight:600;cursor:pointer;";
+
+
+            const botonAceptar =
+                document.createElement("button");
+
+            botonAceptar.type =
+                "button";
+
+            botonAceptar.textContent =
+                "Aceptar ruta optimizada";
+
+            botonAceptar.style.cssText =
+                "background:#15803d;color:#fff;border:0;" +
+                "border-radius:8px;padding:10px 14px;font-weight:600;cursor:pointer;";
+
+
+            let cerrado = false;
+
+
+            const cerrar =
+                aceptar => {
+
+                    if (cerrado) {
+
+                        return;
+                    }
+
+                    cerrado = true;
+
+
+                    document.removeEventListener(
+                        "keydown",
+                        alPulsarTecla
+                    );
+
+
+                    if (fondo.parentNode) {
+
+                        fondo.parentNode.removeChild(
+                            fondo
+                        );
+                    }
+
+
+                    resolve(
+                        aceptar === true
+                    );
+                };
+
+
+            const alPulsarTecla =
+                event => {
+
+                    if (event.key === "Escape") {
+
+                        cerrar(false);
+                    }
+                };
+
+
+            botonAceptar.addEventListener(
+                "click",
+                () => cerrar(true)
+            );
+
+            botonCancelar.addEventListener(
+                "click",
+                () => cerrar(false)
+            );
+
+
+            fondo.addEventListener(
+                "click",
+                event => {
+
+                    if (event.target === fondo) {
+
+                        cerrar(false);
+                    }
+                }
+            );
+
+
+            document.addEventListener(
+                "keydown",
+                alPulsarTecla
+            );
+
+
+            acciones.appendChild(
+                botonCancelar
+            );
+
+            acciones.appendChild(
+                botonAceptar
+            );
+
+
+            panel.appendChild(
+                titulo
+            );
+
+            panel.appendChild(
+                intro
+            );
+
+            panel.appendChild(
+                resumen
+            );
+
+            panel.appendChild(
+                advertencia
+            );
+
+            panel.appendChild(
+                tituloOrden
+            );
+
+            panel.appendChild(
+                orden
+            );
+
+            panel.appendChild(
+                acciones
+            );
+
+
+            fondo.appendChild(
+                panel
+            );
+
+            document.body.appendChild(
+                fondo
+            );
+
+
+            botonAceptar.focus();
+        }
+    );
+}
+
+
+async function optimizarRutaVehiculo(
     vehiculoId
 ) {
 
@@ -10504,20 +15664,260 @@ function reordenarParadas(
         ];
 
 
-    if (!plan) {
-        return;
+    /*
+     * B4 · D-5: la optimización reordena paradas; no es una
+     * modificación permitida de una ruta confirmada.
+     */
+    if (
+        bloquearModificacionPlan(
+            plan,
+            "optimizar_ruta"
+        )
+    ) {
+
+        return {
+            ok: false,
+            motivo: "BLOQUEO_CONFIRMADA",
+            error: motivoBloqueoModificacionPlan(plan)
+        };
     }
 
 
-    if (
-        typeof window.optimizarRutaVehiculo ===
-        "function"
-    ) {
+    if (!plan) {
 
-        window.optimizarRutaVehiculo(
-            vehiculoId,
-            plan.paradas
+        informarOptimizacionRuta(
+            "error",
+            "No existe planificación para el vehículo seleccionado."
         );
+
+        return {
+            ok: false,
+            motivo: "SIN_PLAN"
+        };
+    }
+
+
+    if (optimizacionRutaEnCurso !== null) {
+
+        informarOptimizacionRuta(
+            "info",
+            "Ya hay una optimización de ruta en curso."
+        );
+
+        return {
+            ok: false,
+            motivo: "EN_CURSO"
+        };
+    }
+
+
+    const paradasOriginales =
+        Array.isArray(plan.paradas)
+            ? plan.paradas.slice()
+            : [];
+
+
+    if (paradasOriginales.length < 2) {
+
+        informarOptimizacionRuta(
+            "info",
+            "Añade al menos dos paradas para poder optimizar la ruta."
+        );
+
+        return {
+            ok: false,
+            motivo: "SIN_PARADAS_SUFICIENTES"
+        };
+    }
+
+
+    optimizacionRutaEnCurso =
+        String(vehiculoId);
+
+
+    let aplicacionIniciada = false;
+
+    let calculosRutaOriginal = null;
+    let calculosTemporalesOriginal = null;
+    let horaRegresoEstimadaOriginal = null;
+    let modificadoOriginal = false;
+
+
+    try {
+
+        const ordenOptimizado =
+            calcularOrdenOptimizadoParadas(
+                paradasOriginales
+            );
+
+
+        const paradasOptimizadas =
+            ordenOptimizado.map(
+                indice =>
+                    paradasOriginales[indice]
+            );
+
+
+        if (
+            !validarParadasOptimizacion(
+                paradasOriginales,
+                paradasOptimizadas
+            )
+        ) {
+
+            throw new Error(
+                "La optimización generó un conjunto de paradas no válido."
+            );
+        }
+
+
+        if (
+            mismaOrdenParadasOptimizacion(
+                paradasOriginales,
+                paradasOptimizadas
+            )
+        ) {
+
+            informarOptimizacionRuta(
+                "info",
+                "El orden actual ya es el mejor encontrado. " +
+                "Se conserva la ruta original."
+            );
+
+            return {
+                ok: false,
+                motivo: "SIN_CAMBIO"
+            };
+        }
+
+
+        informarOptimizacionRuta(
+            "info",
+            "Comparando la ruta original con la propuesta optimizada…"
+        );
+
+
+        const metricasOriginal =
+            obtenerMetricasRutaActual(
+                plan,
+                paradasOriginales
+            ) ||
+            await calcularMetricasRutaOSRM(
+                paradasOriginales
+            );
+
+
+        const metricasOptimizada =
+            await calcularMetricasRutaOSRM(
+                paradasOptimizadas
+            );
+
+
+        const hayMejora =
+            metricasOptimizada.distanciaMetros <
+            metricasOriginal.distanciaMetros - 1 ||
+            metricasOptimizada.duracionSegundos <
+            metricasOriginal.duracionSegundos - 1;
+
+
+        if (!hayMejora) {
+
+            informarOptimizacionRuta(
+                "info",
+                "No se ha encontrado una mejora en la ruta optimizada.\n\n" +
+                "Original: " +
+                obtenerResumenMetricasOptimizacion(
+                    metricasOriginal
+                ) +
+                "\nOptimizada: " +
+                obtenerResumenMetricasOptimizacion(
+                    metricasOptimizada
+                ) +
+                "\n\nSe conserva la ruta original."
+            );
+
+            return {
+                ok: false,
+                motivo: "SIN_MEJORA",
+                metricasOriginal,
+                metricasOptimizada
+            };
+        }
+
+
+        const aceptar =
+            await mostrarDialogoComparacionOptimizacion(
+                vehiculoId,
+                paradasOriginales,
+                paradasOptimizadas,
+                metricasOriginal,
+                metricasOptimizada
+            );
+
+
+        if (!aceptar) {
+
+            informarOptimizacionRuta(
+                "info",
+                "Se conserva la ruta original."
+            );
+
+            return {
+                ok: false,
+                motivo: "CANCELADO",
+                metricasOriginal,
+                metricasOptimizada
+            };
+        }
+
+
+        /*
+         * Si la planificación o el orden cambiaron mientras se
+         * comparaba la propuesta, no se aplica nada.
+         *
+         * B4 · tampoco se aplica si la ruta se confirmó durante
+         * la comparación: el orden confirmado no cambia.
+         */
+        if (
+            planificacionDia[vehiculoId] !== plan ||
+            planConContenidoBloqueado(plan) ||
+            !mismaOrdenParadasOptimizacion(
+                paradasOriginales,
+                plan.paradas || []
+            )
+        ) {
+
+            informarOptimizacionRuta(
+                "info",
+                "La planificación cambió durante el cálculo. " +
+                "No se aplica la ruta optimizada."
+            );
+
+            return {
+                ok: false,
+                motivo: "PLAN_CAMBIADO"
+            };
+        }
+
+
+        calculosRutaOriginal =
+            plan.calculosRuta;
+
+        calculosTemporalesOriginal =
+            plan.calculosTemporales;
+
+        horaRegresoEstimadaOriginal =
+            plan.horaRegresoEstimada;
+
+        modificadoOriginal =
+            plan.modificado === true;
+
+
+        plan.paradas =
+            paradasOptimizadas;
+
+        aplicacionIniciada =
+            true;
 
 
         actualizarOrdenes(
@@ -10525,13 +15925,1316 @@ function reordenarParadas(
         );
 
 
+        const resultadoRecalculo =
+            await recalcularYActualizarPlanificacionVehiculo(
+                vehiculoId
+            );
+
+
+        /*
+         * A-1.3b · una edición del usuario canceló el cálculo: su
+         * cambio ya está aplicado sobre estas paradas. No se
+         * revierte nada, no se restauran las paradas originales y
+         * no se informa de un error.
+         */
+        if (
+            resultadoRecalculo &&
+            resultadoRecalculo.estado === "CANCELADO"
+        ) {
+
+            informarOptimizacionRuta(
+                "info",
+                "La planificación cambió durante la optimización. " +
+                "Se conserva el orden actual."
+            );
+
+
+            return {
+                ok: false,
+                motivo: "CANCELADO"
+            };
+        }
+
+
+        const calculoOk =
+            resultadoRecalculo &&
+            resultadoRecalculo.estado === "OK" &&
+            plan.calculosRuta &&
+            plan.calculosRuta.estado === "OK" &&
+            plan.calculosRuta.geometriaEstado === "OK" &&
+            plan.calculosTemporales &&
+            plan.calculosTemporales.estado === "OK";
+
+
+        if (!calculoOk) {
+
+            plan.paradas =
+                paradasOriginales;
+
+            actualizarOrdenes(
+                plan
+            );
+
+            plan.calculosRuta =
+                calculosRutaOriginal;
+
+            plan.calculosTemporales =
+                calculosTemporalesOriginal;
+
+            plan.horaRegresoEstimada =
+                horaRegresoEstimadaOriginal;
+
+            plan.modificado =
+                modificadoOriginal;
+
+            aplicacionIniciada =
+                false;
+
+
+            if (
+                typeof renderizarPlanificacion ===
+                "function"
+            ) {
+
+                renderizarPlanificacion();
+            }
+
+
+            if (
+                typeof dibujarRutas ===
+                "function"
+            ) {
+
+                dibujarRutas();
+            }
+
+
+            informarOptimizacionRuta(
+                "error",
+                "No se pudo calcular la ruta optimizada. " +
+                "Se conserva la ruta original."
+            );
+
+            return {
+                ok: false,
+                motivo: "ERROR_CALCULO",
+                error:
+                    resultadoRecalculo &&
+                    resultadoRecalculo.error
+                        ? resultadoRecalculo.error
+                        : "El recálculo no devolvió una ruta válida."
+            };
+        }
+
+
         marcarPlanificacionModificada(
             plan
         );
 
 
-        renderizarPlanificacion();
+        informarOptimizacionRuta(
+            "exito",
+            "Ruta optimizada aplicada. " +
+            "Se ha programado el guardado de la planificación."
+        );
 
+
+        return {
+            ok: true,
+            metricasOriginal,
+            metricasOptimizada
+        };
+
+    } catch (error) {
+
+        if (aplicacionIniciada) {
+
+            plan.paradas =
+                paradasOriginales;
+
+            actualizarOrdenes(
+                plan
+            );
+
+            plan.calculosRuta =
+                calculosRutaOriginal;
+
+            plan.calculosTemporales =
+                calculosTemporalesOriginal;
+
+            plan.horaRegresoEstimada =
+                horaRegresoEstimadaOriginal;
+
+            plan.modificado =
+                modificadoOriginal;
+
+            aplicacionIniciada =
+                false;
+
+
+            if (
+                typeof renderizarPlanificacion ===
+                "function"
+            ) {
+
+                renderizarPlanificacion();
+            }
+
+
+            if (
+                typeof dibujarRutas ===
+                "function"
+            ) {
+
+                dibujarRutas();
+            }
+        }
+
+
+        informarOptimizacionRuta(
+            "error",
+            "No se pudo optimizar la ruta. " +
+            "Se conserva la ruta original.\n\n" +
+            (
+                error &&
+                error.message
+                    ? error.message
+                    : "Error desconocido."
+            )
+        );
+
+
+        return {
+            ok: false,
+            motivo: "ERROR",
+            error:
+                error &&
+                error.message
+                    ? error.message
+                    : "Error desconocido."
+        };
+
+    } finally {
+
+        optimizacionRutaEnCurso =
+            null;
+    }
+}
+
+
+async function reordenarParadas(
+    vehiculoId
+) {
+
+    return optimizarRutaVehiculo(
+        vehiculoId
+    );
+}
+
+
+/* ============================================================
+   ALTERNATIVAS DE TRAZADO
+   ------------------------------------------------------------
+   Una única consulta cubre la ruta completa:
+   CRF -> paradas en su orden actual -> CRF.
+   Nunca se reordena ninguna parada y ninguna alternativa se
+   aplica sin una acción explícita del usuario.
+============================================================ */
+
+let previsualizacionAlternativasRuta = null;
+
+
+function informarAlternativasRuta(
+    tipo,
+    texto
+) {
+
+    try {
+
+        if (
+            typeof mostrarNotificacionAviso ===
+            "function"
+        ) {
+
+            mostrarNotificacionAviso(
+                tipo,
+                texto
+            );
+
+            return;
+        }
+
+
+        if (typeof alert === "function") {
+
+            alert(texto);
+        }
+
+    } catch (error) {
+
+        if (
+            typeof console !== "undefined" &&
+            typeof console.warn === "function"
+        ) {
+
+            console.warn(
+                "No se pudo mostrar el aviso de alternativas de ruta.",
+                error
+            );
+        }
+    }
+}
+
+
+function obtenerMotorRutasOSRM() {
+
+    if (typeof obtenerRutasOSRM === "function") {
+
+        return obtenerRutasOSRM;
+    }
+
+
+    if (
+        typeof window !== "undefined" &&
+        typeof window.obtenerRutasOSRM === "function"
+    ) {
+
+        return window.obtenerRutasOSRM;
+    }
+
+
+    if (
+        typeof globalThis !== "undefined" &&
+        typeof globalThis.obtenerRutasOSRM === "function"
+    ) {
+
+        return globalThis.obtenerRutasOSRM;
+    }
+
+
+    return null;
+}
+
+
+function construirCalculosRutaAlternativa(
+    puntos,
+    ruta
+) {
+
+    if (
+        !Array.isArray(puntos) ||
+        puntos.length < 2 ||
+        !ruta ||
+        typeof ruta !== "object"
+    ) {
+
+        return null;
+    }
+
+
+    const legs =
+        Array.isArray(ruta.legs)
+            ? ruta.legs
+            : [];
+
+
+    if (legs.length !== puntos.length - 1) {
+
+        return null;
+    }
+
+
+    const tramos = [];
+
+
+    for (
+        let indice = 0;
+        indice < legs.length;
+        indice++
+    ) {
+
+        const leg =
+            legs[indice];
+
+        const distancia =
+            Number(
+                leg &&
+                leg.distance
+            );
+
+        const duracion =
+            Number(
+                leg &&
+                leg.duration
+            );
+
+
+        if (
+            !Number.isFinite(distancia) ||
+            !Number.isFinite(duracion) ||
+            distancia < 0 ||
+            duracion < 0
+        ) {
+
+            return null;
+        }
+
+
+        tramos.push({
+            origen: {
+                lat: Number(
+                    puntos[indice].lat
+                ),
+                lng: Number(
+                    puntos[indice].lng
+                )
+            },
+            destino: {
+                lat: Number(
+                    puntos[indice + 1].lat
+                ),
+                lng: Number(
+                    puntos[indice + 1].lng
+                )
+            },
+            estado: "OK",
+            distanciaMetros: distancia,
+            duracionSegundos: duracion
+        });
+    }
+
+
+    const origen =
+        puntos[0];
+
+    const destino =
+        puntos[puntos.length - 1];
+
+
+    const geometria =
+        extraerCoordenadasGeometriaOSRM(
+            ruta,
+            origen,
+            destino
+        );
+
+
+    if (!geometriaValidaOSRM(geometria)) {
+
+        return null;
+    }
+
+
+    return {
+        estado: "OK",
+        origenCRF: {
+            lat: Number(origen.lat),
+            lng: Number(origen.lng)
+        },
+        tramos: tramos,
+        geometria: geometria,
+        geometriaEstado: "OK"
+    };
+}
+
+
+function construirAlternativasRutaDesdeOSRM(
+    puntos,
+    rutasOSRM
+) {
+
+    if (!Array.isArray(rutasOSRM)) {
+
+        return [];
+    }
+
+
+    const alternativas = [];
+
+
+    rutasOSRM.forEach(
+        elemento => {
+
+            const ruta =
+                elemento &&
+                typeof elemento === "object" &&
+                elemento.ruta &&
+                typeof elemento.ruta === "object"
+                    ? elemento.ruta
+                    : elemento;
+
+
+            const calculosRuta =
+                construirCalculosRutaAlternativa(
+                    puntos,
+                    ruta
+                );
+
+
+            if (!calculosRuta) {
+
+                return;
+            }
+
+
+            let distanciaMetros =
+                elemento &&
+                Number.isFinite(
+                    Number(
+                        elemento.distanciaMetros
+                    )
+                )
+                    ? Number(
+                        elemento.distanciaMetros
+                    )
+                    : Number(
+                        ruta.distance
+                    );
+
+
+            let duracionSegundos =
+                elemento &&
+                Number.isFinite(
+                    Number(
+                        elemento.duracionSegundos
+                    )
+                )
+                    ? Number(
+                        elemento.duracionSegundos
+                    )
+                    : Number(
+                        ruta.duration
+                    );
+
+
+            if (
+                !Number.isFinite(distanciaMetros) ||
+                distanciaMetros < 0
+            ) {
+
+                distanciaMetros =
+                    calculosRuta.tramos.reduce(
+                        (total, tramo) =>
+                            total +
+                            tramo.distanciaMetros,
+                        0
+                    );
+            }
+
+
+            if (
+                !Number.isFinite(duracionSegundos) ||
+                duracionSegundos < 0
+            ) {
+
+                duracionSegundos =
+                    calculosRuta.tramos.reduce(
+                        (total, tramo) =>
+                            total +
+                            tramo.duracionSegundos,
+                        0
+                    );
+            }
+
+
+            if (
+                !Number.isFinite(distanciaMetros) ||
+                !Number.isFinite(duracionSegundos) ||
+                distanciaMetros < 0 ||
+                duracionSegundos < 0
+            ) {
+
+                return;
+            }
+
+
+            alternativas.push({
+                indice:
+                    alternativas.length,
+                etiqueta:
+                    alternativas.length === 0
+                        ? "Ruta 1 · Principal"
+                        : "Ruta " +
+                            (alternativas.length + 1),
+                distanciaMetros:
+                    distanciaMetros,
+                duracionSegundos:
+                    duracionSegundos,
+                geometria:
+                    calculosRuta.geometria,
+                calculosRuta:
+                    calculosRuta,
+                ruta:
+                    ruta
+            });
+        }
+    );
+
+
+    return alternativas;
+}
+
+
+function limpiarPrevisualizacionAlternativasRuta() {
+
+    const estado =
+        previsualizacionAlternativasRuta;
+
+
+    previsualizacionAlternativasRuta =
+        null;
+
+
+    if (!estado) {
+
+        return;
+    }
+
+
+    try {
+
+        if (
+            estado.grupo &&
+            typeof estado.grupo.remove === "function"
+        ) {
+
+            estado.grupo.remove();
+        }
+
+    } catch (error) {
+
+        if (
+            typeof console !== "undefined" &&
+            typeof console.warn === "function"
+        ) {
+
+            console.warn(
+                "No se pudo retirar la previsualización de trazados.",
+                error
+            );
+        }
+    }
+}
+
+
+function actualizarPrevisualizacionAlternativasRuta(
+    indiceSeleccionado
+) {
+
+    const estado =
+        previsualizacionAlternativasRuta;
+
+
+    if (!estado) {
+
+        return;
+    }
+
+
+    estado.indiceSeleccionado =
+        indiceSeleccionado;
+
+
+    estado.lineas.forEach(
+        elemento => {
+
+            const activa =
+                elemento.indice ===
+                indiceSeleccionado;
+
+
+            try {
+
+                elemento.linea.setStyle({
+                    weight: activa
+                        ? 8
+                        : 4,
+                    opacity: activa
+                        ? 1
+                        : 0.35,
+                    dashArray: activa
+                        ? null
+                        : "7 7"
+                });
+
+
+                if (
+                    activa &&
+                    typeof elemento.linea.bringToFront ===
+                        "function"
+                ) {
+
+                    elemento.linea.bringToFront();
+                }
+
+            } catch (error) {
+
+                if (
+                    typeof console !== "undefined" &&
+                    typeof console.warn === "function"
+                ) {
+
+                    console.warn(
+                        "No se pudo actualizar el estilo del trazado.",
+                        error
+                    );
+                }
+            }
+        }
+    );
+
+
+    try {
+
+        const seleccionada =
+            estado.lineas.find(
+                elemento =>
+                    elemento.indice ===
+                    indiceSeleccionado
+            );
+
+
+        if (
+            seleccionada &&
+            typeof mapa !== "undefined" &&
+            mapa &&
+            typeof mapa.fitBounds === "function" &&
+            typeof seleccionada.linea.getBounds ===
+                "function"
+        ) {
+
+            mapa.fitBounds(
+                seleccionada.linea.getBounds(),
+                {
+                    padding: [24, 24],
+                    maxZoom: 16
+                }
+            );
+        }
+
+    } catch (error) {
+
+        if (
+            typeof console !== "undefined" &&
+            typeof console.warn === "function"
+        ) {
+
+            console.warn(
+                "No se pudo centrar el mapa en el trazado seleccionado.",
+                error
+            );
+        }
+    }
+}
+
+
+function crearPrevisualizacionAlternativasRuta(
+    alternativas,
+    indiceSeleccionado
+) {
+
+    limpiarPrevisualizacionAlternativasRuta();
+
+
+    if (
+        !Array.isArray(alternativas) ||
+        !alternativas.length ||
+        typeof mapa === "undefined" ||
+        !mapa ||
+        typeof L === "undefined" ||
+        !L ||
+        typeof L.layerGroup !== "function" ||
+        typeof L.polyline !== "function"
+    ) {
+
+        return null;
+    }
+
+
+    const colores = [
+        "#1565C0",
+        "#EF6C00",
+        "#6A1B9A"
+    ];
+
+    const grupo =
+        L.layerGroup();
+
+    const lineas = [];
+
+
+    alternativas.forEach(
+        (alternativa, indice) => {
+
+            if (
+                !alternativa ||
+                !Array.isArray(
+                    alternativa.geometria
+                ) ||
+                alternativa.geometria.length < 2
+            ) {
+
+                return;
+            }
+
+
+            const linea =
+                L.polyline(
+                    alternativa.geometria,
+                    {
+                        color:
+                            colores[
+                                indice %
+                                colores.length
+                            ],
+                        weight: 6,
+                        opacity: 0.8,
+                        dashArray: "8 6",
+                        lineJoin: "round"
+                    }
+                );
+
+
+            linea.addTo(grupo);
+
+
+            lineas.push({
+                indice: indice,
+                linea: linea
+            });
+        }
+    );
+
+
+    if (!lineas.length) {
+
+        return null;
+    }
+
+
+    try {
+
+        grupo.addTo(mapa);
+
+    } catch (error) {
+
+        if (
+            typeof console !== "undefined" &&
+            typeof console.warn === "function"
+        ) {
+
+            console.warn(
+                "No se pudo añadir la previsualización al mapa.",
+                error
+            );
+        }
+
+        return null;
+    }
+
+
+    previsualizacionAlternativasRuta = {
+        grupo: grupo,
+        lineas: lineas,
+        indiceSeleccionado: null
+    };
+
+
+    actualizarPrevisualizacionAlternativasRuta(
+        Number.isInteger(indiceSeleccionado)
+            ? indiceSeleccionado
+            : 0
+    );
+
+
+    return previsualizacionAlternativasRuta;
+}
+
+
+function mostrarDialogoAlternativasRuta(
+    vehiculoId,
+    alternativas,
+    metricasActual,
+    paradas
+) {
+
+    return new Promise(
+        resolve => {
+
+            if (
+                typeof document === "undefined" ||
+                !document.body
+            ) {
+
+                limpiarPrevisualizacionAlternativasRuta();
+
+                resolve(null);
+
+                return;
+            }
+
+
+            const fondo =
+                document.createElement("div");
+
+            fondo.id =
+                "dialogo-alternativas-ruta";
+
+            fondo.setAttribute(
+                "role",
+                "dialog"
+            );
+
+            fondo.setAttribute(
+                "aria-modal",
+                "true"
+            );
+
+            fondo.style.cssText =
+                "position:fixed;inset:0;z-index:10005;" +
+                "background:rgba(0,0,0,0.35);display:flex;" +
+                "align-items:center;justify-content:center;padding:16px;";
+
+
+            const panel =
+                document.createElement("div");
+
+            panel.style.cssText =
+                "background:#fff;color:#222;max-width:640px;width:100%;" +
+                "max-height:88vh;overflow:auto;border-radius:12px;" +
+                "padding:20px;box-shadow:0 10px 30px rgba(0,0,0,0.35);";
+
+
+            const titulo =
+                document.createElement("h2");
+
+            titulo.textContent =
+                "Buscar rutas alternativas · " +
+                String(
+                    typeof obtenerNombreVehiculo ===
+                        "function"
+                        ? obtenerNombreVehiculo(
+                            vehiculoId
+                        )
+                        : vehiculoId
+                );
+
+            titulo.style.cssText =
+                "margin:0 0 12px 0;font-size:1.25rem;";
+
+
+            const intro =
+                document.createElement("p");
+
+            intro.textContent =
+                "Se mantiene el orden actual de las paradas. " +
+                "Selecciona una ruta alternativa para resaltarla en el mapa. " +
+                "No se aplicará ningún cambio hasta que pulses " +
+                "el botón de aceptar.";
+
+            intro.style.cssText =
+                "margin:0 0 12px 0;line-height:1.45;";
+
+
+            const orden =
+                document.createElement("p");
+
+            orden.textContent =
+                "Paradas: " +
+                (
+                    Array.isArray(paradas)
+                        ? paradas.length
+                        : 0
+                ) +
+                " · el orden no se modificará.";
+
+            orden.style.cssText =
+                "margin:0 0 12px 0;color:#455a64;font-weight:600;";
+
+
+            const lista =
+                document.createElement("div");
+
+            lista.style.cssText =
+                "display:grid;gap:10px;margin:0 0 16px 0;";
+
+
+            let seleccionada = 0;
+
+            const tarjetas = [];
+
+
+            const actualizarTarjetas =
+                () => {
+
+                    tarjetas.forEach(
+                        (tarjeta, indice) => {
+
+                            const activa =
+                                indice ===
+                                seleccionada;
+
+
+                            tarjeta.etiqueta.style.borderColor =
+                                activa
+                                    ? "#15803d"
+                                    : "#d9dee3";
+
+                            tarjeta.etiqueta.style.background =
+                                activa
+                                    ? "#f0fdf4"
+                                    : "#f8fafc";
+
+                            tarjeta.etiqueta.style.boxShadow =
+                                activa
+                                    ? "0 0 0 2px rgba(21,128,61,0.16)"
+                                    : "none";
+                        }
+                    );
+                };
+
+
+            alternativas.forEach(
+                (alternativa, indice) => {
+
+                    const etiqueta =
+                        document.createElement("label");
+
+                    etiqueta.style.cssText =
+                        "display:block;border:1px solid #d9dee3;" +
+                        "border-radius:8px;padding:12px;" +
+                        "background:#f8fafc;cursor:pointer;" +
+                        "line-height:1.45;";
+
+
+                    const radio =
+                        document.createElement("input");
+
+                    radio.type =
+                        "radio";
+
+                    radio.name =
+                        "alternativa-ruta-" +
+                        String(vehiculoId);
+
+                    radio.value =
+                        String(indice);
+
+                    radio.checked =
+                        indice === 0;
+
+                    radio.style.cssText =
+                        "margin-right:8px;";
+
+
+                    const nombre =
+                        document.createElement("strong");
+
+                    nombre.textContent =
+                        alternativa.etiqueta;
+
+
+                    const datos =
+                        document.createElement("div");
+
+                    datos.textContent =
+                        "Distancia: " +
+                        formatearDistanciaOptimizacion(
+                            alternativa.distanciaMetros
+                        ) +
+                        " · Duración: " +
+                        formatearDuracionOptimizacion(
+                            alternativa.duracionSegundos
+                        );
+
+                    datos.style.cssText =
+                        "margin-top:4px;color:#455a64;";
+
+
+                    radio.addEventListener(
+                        "change",
+                        () => {
+
+                            if (!radio.checked) {
+
+                                return;
+                            }
+
+
+                            seleccionada =
+                                indice;
+
+                            actualizarTarjetas();
+
+                            actualizarPrevisualizacionAlternativasRuta(
+                                indice
+                            );
+                        }
+                    );
+
+
+                    etiqueta.appendChild(
+                        radio
+                    );
+
+                    etiqueta.appendChild(
+                        nombre
+                    );
+
+                    etiqueta.appendChild(
+                        datos
+                    );
+
+
+                    tarjetas.push({
+                        etiqueta: etiqueta,
+                        radio: radio
+                    });
+
+
+                    lista.appendChild(
+                        etiqueta
+                    );
+                }
+            );
+
+
+            const acciones =
+                document.createElement("div");
+
+            acciones.style.cssText =
+                "display:flex;gap:10px;justify-content:flex-end;" +
+                "flex-wrap:wrap;";
+
+
+            const botonCancelar =
+                document.createElement("button");
+
+            botonCancelar.type =
+                "button";
+
+            botonCancelar.textContent =
+                "Cancelar";
+
+            botonCancelar.style.cssText =
+                "background:#eef1f4;color:#263238;border:1px solid #c7ced4;" +
+                "border-radius:8px;padding:10px 14px;font-weight:600;cursor:pointer;";
+
+
+            const botonAceptar =
+                document.createElement("button");
+
+            botonAceptar.type =
+                "button";
+
+            botonAceptar.textContent =
+                "Aplicar ruta alternativa seleccionada";
+
+            botonAceptar.style.cssText =
+                "background:#15803d;color:#fff;border:0;" +
+                "border-radius:8px;padding:10px 14px;font-weight:600;cursor:pointer;";
+
+
+            let cerrado = false;
+
+
+            const cerrar =
+                resultado => {
+
+                    if (cerrado) {
+
+                        return;
+                    }
+
+                    cerrado = true;
+
+
+                    document.removeEventListener(
+                        "keydown",
+                        alPulsarTecla
+                    );
+
+
+                    limpiarPrevisualizacionAlternativasRuta();
+
+
+                    if (fondo.parentNode) {
+
+                        fondo.parentNode.removeChild(
+                            fondo
+                        );
+                    }
+
+
+                    resolve(
+                        resultado === undefined
+                            ? null
+                            : resultado
+                    );
+                };
+
+
+            const alPulsarTecla =
+                event => {
+
+                    if (event.key === "Escape") {
+
+                        cerrar(null);
+                    }
+                };
+
+
+            botonAceptar.addEventListener(
+                "click",
+                () => cerrar(seleccionada)
+            );
+
+            botonCancelar.addEventListener(
+                "click",
+                () => cerrar(null)
+            );
+
+
+            fondo.addEventListener(
+                "click",
+                event => {
+
+                    if (event.target === fondo) {
+
+                        cerrar(null);
+                    }
+                }
+            );
+
+
+            document.addEventListener(
+                "keydown",
+                alPulsarTecla
+            );
+
+
+            acciones.appendChild(
+                botonCancelar
+            );
+
+            acciones.appendChild(
+                botonAceptar
+            );
+
+
+            panel.appendChild(
+                titulo
+            );
+
+            panel.appendChild(
+                intro
+            );
+
+            panel.appendChild(
+                orden
+            );
+
+
+            if (metricasActual) {
+
+                const resumenActual =
+                    document.createElement("p");
+
+                resumenActual.textContent =
+                    "Ruta actual · " +
+                    obtenerResumenMetricasOptimizacion(
+                        metricasActual
+                    );
+
+                resumenActual.style.cssText =
+                    "margin:0 0 12px 0;color:#455a64;" +
+                    "line-height:1.45;";
+
+                panel.appendChild(
+                    resumenActual
+                );
+            }
+
+
+            if (alternativas.length === 1) {
+
+                const nota =
+                    document.createElement("p");
+
+                nota.textContent =
+                    "Solo hay una ruta alternativa disponible.";
+
+                nota.style.cssText =
+                    "margin:0 0 12px 0;color:#b45309;" +
+                    "font-weight:600;line-height:1.45;";
+
+                panel.appendChild(
+                    nota
+                );
+            }
+
+
+            panel.appendChild(
+                lista
+            );
+
+            panel.appendChild(
+                acciones
+            );
+
+
+            fondo.appendChild(
+                panel
+            );
+
+            document.body.appendChild(
+                fondo
+            );
+
+
+            actualizarTarjetas();
+
+
+            crearPrevisualizacionAlternativasRuta(
+                alternativas,
+                0
+            );
+
+
+            botonAceptar.focus();
+        }
+    );
+}
+
+
+function refrescarVistaAlternativaRuta() {
+
+    try {
+
+        if (
+            typeof renderizarPlanificacion ===
+            "function"
+        ) {
+
+            renderizarPlanificacion();
+        }
+
+    } catch (error) {
+
+        if (
+            typeof console !== "undefined" &&
+            typeof console.warn === "function"
+        ) {
+
+            console.warn(
+                "No se pudo renderizar la planificación tras aplicar el trazado.",
+                error
+            );
+        }
+    }
+
+
+    try {
 
         if (
             typeof dibujarRutas ===
@@ -10541,14 +17244,666 @@ function reordenarParadas(
             dibujarRutas();
         }
 
+    } catch (error) {
 
-        return;
+        if (
+            typeof console !== "undefined" &&
+            typeof console.warn === "function"
+        ) {
+
+            console.warn(
+                "No se pudo actualizar el mapa tras aplicar el trazado.",
+                error
+            );
+        }
+    }
+}
+
+
+function paradasCoincidenConCalculosAlternativa(
+    paradas,
+    calculosRuta
+) {
+
+    if (
+        !Array.isArray(paradas) ||
+        !calculosRuta ||
+        !Array.isArray(calculosRuta.tramos)
+    ) {
+
+        return false;
     }
 
 
-    alert(
-        "La recalculación automática de la ruta se ejecutará cuando esté conectado el motor de rutas."
+    let puntos;
+
+
+    try {
+
+        puntos =
+            construirPuntosRutaOptimizacion(
+                paradas
+            );
+
+    } catch (error) {
+
+        return false;
+    }
+
+
+    if (
+        !Array.isArray(puntos) ||
+        puntos.length !==
+            calculosRuta.tramos.length + 1
+    ) {
+
+        return false;
+    }
+
+
+    return calculosRuta.tramos.every(
+        (tramo, indice) => {
+
+            if (
+                !tramo ||
+                !tramo.origen ||
+                !tramo.destino
+            ) {
+
+                return false;
+            }
+
+
+            return (
+                Math.abs(
+                    Number(tramo.origen.lat) -
+                    Number(puntos[indice].lat)
+                ) < 1e-6 &&
+                Math.abs(
+                    Number(tramo.origen.lng) -
+                    Number(puntos[indice].lng)
+                ) < 1e-6 &&
+                Math.abs(
+                    Number(tramo.destino.lat) -
+                    Number(puntos[indice + 1].lat)
+                ) < 1e-6 &&
+                Math.abs(
+                    Number(tramo.destino.lng) -
+                    Number(puntos[indice + 1].lng)
+                ) < 1e-6
+            );
+        }
     );
+}
+
+
+function aplicarAlternativaRuta(
+    vehiculoId,
+    plan,
+    paradasOriginales,
+    alternativa
+) {
+
+    /*
+     * B4 · D-5: aplicar una alternativa cambia el trazado
+     * elegido (contenido de la ruta), no solo la geometría
+     * recalculada. No está permitido en una ruta confirmada.
+     */
+    if (
+        bloquearModificacionPlan(
+            plan,
+            "aplicar_alternativa"
+        )
+    ) {
+
+        return {
+            ok: false,
+            motivo: "BLOQUEO_CONFIRMADA",
+            error: motivoBloqueoModificacionPlan(plan)
+        };
+    }
+
+
+    if (
+        !plan ||
+        !alternativa ||
+        !alternativa.calculosRuta ||
+        !Array.isArray(paradasOriginales)
+    ) {
+
+        return {
+            ok: false,
+            motivo: "ALTERNATIVA_INVALIDA"
+        };
+    }
+
+
+    const paradasActuales =
+        plan.paradas || [];
+
+
+    const tramosEsperados =
+        Array.isArray(
+            alternativa.calculosRuta.tramos
+        )
+            ? alternativa.calculosRuta.tramos.length
+            : -1;
+
+
+    /*
+     * Si la alternativa trae el número de tramos esperado, sus
+     * coordenadas deben seguir coincidiendo con el plan actual.
+     * Si no los trae, se deja que el cálculo de horarios detecte
+     * la alternativa inválida y restaure la ruta anterior.
+     */
+    const coordenadasSinCambios =
+        tramosEsperados !==
+            paradasOriginales.length + 1 ||
+        paradasCoincidenConCalculosAlternativa(
+            paradasActuales,
+            alternativa.calculosRuta
+        );
+
+
+    if (
+        planificacionDia[vehiculoId] !== plan ||
+        !mismaOrdenParadasOptimizacion(
+            paradasOriginales,
+            paradasActuales
+        ) ||
+        !coordenadasSinCambios
+    ) {
+
+        informarAlternativasRuta(
+            "info",
+            "La planificación cambió durante la consulta. " +
+            "No se aplica la ruta alternativa."
+        );
+
+        return {
+            ok: false,
+            motivo: "PLAN_CAMBIADO"
+        };
+    }
+
+
+    const calculosRutaOriginal =
+        plan.calculosRuta;
+
+    const calculosTemporalesOriginal =
+        plan.calculosTemporales;
+
+    const horaRegresoEstimadaOriginal =
+        plan.horaRegresoEstimada;
+
+
+    /*
+     * A-1.3b · se aborta el cálculo en vuelo de este vehículo:
+     * sus tramos ya no representan la alternativa elegida. Se
+     * llega aquí solo tras superar todas las validaciones.
+     */
+    cancelarCalculoOSRM(
+        String(vehiculoId)
+    );
+
+
+    /*
+     * Cualquier recálculo OSRM iniciado antes de esta elección
+     * deja de ser vigente. El trazado elegido debe prevalecer.
+     */
+    versionesRecalculoPlanificacion[
+        String(vehiculoId)
+    ] =
+        (
+            Number(
+                versionesRecalculoPlanificacion[
+                    String(vehiculoId)
+                ]
+            ) || 0
+        ) + 1;
+
+
+    plan.calculosRuta =
+        alternativa.calculosRuta;
+
+
+    try {
+
+        const resultadoTemporal =
+            calcularTiemposPlanificacionVehiculo(
+                String(vehiculoId)
+            );
+
+
+        const calculoOk =
+            plan.calculosRuta &&
+            plan.calculosRuta.estado === "OK" &&
+            plan.calculosRuta.geometriaEstado === "OK" &&
+            plan.calculosTemporales &&
+            plan.calculosTemporales.estado === "OK" &&
+            resultadoTemporal &&
+            resultadoTemporal.estado === "OK";
+
+
+        if (!calculoOk) {
+
+            throw new Error(
+                "No se pudieron recalcular los horarios de la ruta alternativa."
+            );
+        }
+
+
+        /*
+         * No se marca la planificación como modificada: la
+         * geometría y los horarios son datos derivados y el
+         * payload persistido no incluye geometría. Se respeta el
+         * mecanismo de guardado existente sin inventar persistencia.
+         */
+        refrescarVistaAlternativaRuta();
+
+
+        informarAlternativasRuta(
+            "exito",
+            "Ruta alternativa aplicada. " +
+            "Se mantiene el orden actual de las paradas."
+        );
+
+
+        return {
+            ok: true,
+            alternativa: alternativa
+        };
+
+    } catch (error) {
+
+        plan.calculosRuta =
+            calculosRutaOriginal;
+
+        plan.calculosTemporales =
+            calculosTemporalesOriginal;
+
+        plan.horaRegresoEstimada =
+            horaRegresoEstimadaOriginal;
+
+
+        refrescarVistaAlternativaRuta();
+
+
+        informarAlternativasRuta(
+            "error",
+            "No se pudo aplicar la ruta alternativa. " +
+            "Se conserva la ruta anterior.\n\n" +
+            (
+                error &&
+                error.message
+                    ? error.message
+                    : "Error desconocido."
+            )
+        );
+
+
+        return {
+            ok: false,
+            motivo: "ERROR_CALCULO",
+            error:
+                error &&
+                error.message
+                    ? error.message
+                    : "Error desconocido."
+        };
+    }
+}
+
+
+async function mostrarAlternativasRuta(
+    vehiculoId
+) {
+
+    if (alternativasRutaEnCurso !== null) {
+
+        informarAlternativasRuta(
+            "info",
+            "Ya hay una consulta de rutas alternativas en curso."
+        );
+
+        return {
+            ok: false,
+            motivo: "EN_CURSO"
+        };
+    }
+
+
+    const plan =
+        planificacionDia[
+            vehiculoId
+        ];
+
+
+    if (!plan) {
+
+        informarAlternativasRuta(
+            "error",
+            "No existe planificación para el vehículo seleccionado."
+        );
+
+        return {
+            ok: false,
+            motivo: "SIN_PLAN"
+        };
+    }
+
+
+    const paradasOriginales =
+        Array.isArray(plan.paradas)
+            ? plan.paradas.slice()
+            : [];
+
+
+    if (!paradasOriginales.length) {
+
+        informarAlternativasRuta(
+            "info",
+            "Añade al menos una parada para buscar rutas alternativas."
+        );
+
+        return {
+            ok: false,
+            motivo: "SIN_PARADAS"
+        };
+    }
+
+
+    const motor =
+        obtenerMotorRutasOSRM();
+
+
+    if (typeof motor !== "function") {
+
+        informarAlternativasRuta(
+            "error",
+            "El servicio de rutas OSRM no está disponible."
+        );
+
+        return {
+            ok: false,
+            motivo: "SIN_MOTOR_OSRM"
+        };
+    }
+
+
+    alternativasRutaEnCurso =
+        String(vehiculoId);
+
+
+    try {
+
+        let puntos;
+
+
+        try {
+
+            puntos =
+                construirPuntosRutaOptimizacion(
+                    paradasOriginales
+                );
+
+        } catch (error) {
+
+            informarAlternativasRuta(
+                "error",
+                "No se pueden calcular rutas alternativas. " +
+                (
+                    error &&
+                    error.message
+                        ? error.message
+                        : "Revisa las coordenadas de las paradas."
+                )
+            );
+
+            return {
+                ok: false,
+                motivo: "COORDENADAS_INVALIDAS"
+            };
+        }
+
+
+        if (
+            !Array.isArray(puntos) ||
+            puntos.length < 3
+        ) {
+
+            informarAlternativasRuta(
+                "info",
+                "La ruta no tiene paradas suficientes para comparar rutas alternativas."
+            );
+
+            return {
+                ok: false,
+                motivo: "SIN_PARADAS_SUFICIENTES"
+            };
+        }
+
+
+        const origen =
+            puntos[0];
+
+        const destino =
+            puntos[puntos.length - 1];
+
+        const paradasCoordenadas =
+            puntos.slice(1, -1);
+
+
+        informarAlternativasRuta(
+            "info",
+            "Consultando rutas alternativas para la ruta completa…"
+        );
+
+
+        let rutasOSRM;
+
+
+        try {
+
+            rutasOSRM =
+                await motor(
+                    origen,
+                    paradasCoordenadas,
+                    destino,
+                    {
+                        alternativas: 3
+                    }
+                );
+
+        } catch (error) {
+
+            informarAlternativasRuta(
+                "error",
+                "No se pudieron obtener las rutas alternativas. " +
+                "Se conserva la ruta actual.\n\n" +
+                (
+                    error &&
+                    error.message
+                        ? error.message
+                        : "Error desconocido."
+                )
+            );
+
+            return {
+                ok: false,
+                motivo: "ERROR_OSRM",
+                error:
+                    error &&
+                    error.message
+                        ? error.message
+                        : "Error desconocido."
+            };
+        }
+
+
+        if (
+            !Array.isArray(rutasOSRM) ||
+            !rutasOSRM.length
+        ) {
+
+            informarAlternativasRuta(
+                "info",
+                "OSRM no ha devuelto ninguna ruta alternativa. " +
+                "Se conserva la ruta actual."
+            );
+
+            return {
+                ok: false,
+                motivo: "SIN_RUTAS"
+            };
+        }
+
+
+        const alternativas =
+            construirAlternativasRutaDesdeOSRM(
+                puntos,
+                rutasOSRM
+            );
+
+
+        if (!alternativas.length) {
+
+            informarAlternativasRuta(
+                "error",
+                "OSRM ha devuelto rutas alternativas sin tramos válidos. " +
+                "Se conserva la ruta actual."
+            );
+
+            return {
+                ok: false,
+                motivo: "SIN_ALTERNATIVAS_VALIDAS"
+            };
+        }
+
+
+        if (
+            planificacionDia[vehiculoId] !== plan ||
+            planConContenidoBloqueado(plan) ||
+            !mismaOrdenParadasOptimizacion(
+                paradasOriginales,
+                plan.paradas || []
+            )
+        ) {
+
+            informarAlternativasRuta(
+                "info",
+                "La planificación cambió durante la consulta. " +
+                "No se aplica ninguna ruta alternativa."
+            );
+
+            return {
+                ok: false,
+                motivo: "PLAN_CAMBIADO"
+            };
+        }
+
+
+        let metricasActual = null;
+
+
+        try {
+
+            metricasActual =
+                obtenerMetricasRutaActual(
+                    plan,
+                    paradasOriginales
+                );
+
+        } catch (error) {
+
+            metricasActual =
+                null;
+        }
+
+
+        let indiceSeleccionado;
+
+
+        try {
+
+            indiceSeleccionado =
+                await mostrarDialogoAlternativasRuta(
+                    vehiculoId,
+                    alternativas,
+                    metricasActual,
+                    paradasOriginales
+                );
+
+        } catch (error) {
+
+            limpiarPrevisualizacionAlternativasRuta();
+
+            informarAlternativasRuta(
+                "error",
+                "No se pudo mostrar el selector de rutas alternativas. " +
+                "Se conserva la ruta actual."
+            );
+
+            return {
+                ok: false,
+                motivo: "ERROR_DIALOGO",
+                error:
+                    error &&
+                    error.message
+                        ? error.message
+                        : "Error desconocido."
+            };
+        }
+
+
+        if (
+            indiceSeleccionado === null ||
+            indiceSeleccionado === undefined
+        ) {
+
+            informarAlternativasRuta(
+                "info",
+                "Se conserva la ruta actual."
+            );
+
+            return {
+                ok: false,
+                motivo: "CANCELADO"
+            };
+        }
+
+
+        const alternativa =
+            alternativas[indiceSeleccionado];
+
+
+        if (!alternativa) {
+
+            informarAlternativasRuta(
+                "error",
+                "La ruta alternativa seleccionada no es válida. " +
+                "Se conserva la ruta actual."
+            );
+
+            return {
+                ok: false,
+                motivo: "ALTERNATIVA_INVALIDA"
+            };
+        }
+
+
+        return aplicarAlternativaRuta(
+            vehiculoId,
+            plan,
+            paradasOriginales,
+            alternativa
+        );
+
+    } finally {
+
+        alternativasRutaEnCurso =
+            null;
+    }
 }
 
 
@@ -10568,7 +17923,21 @@ function cambiarRutaPlanificada(
 
 
     if (!plan) {
-        return;
+        return false;
+    }
+
+
+    /*
+     * B4 · la ruta activa forma parte del contenido confirmado.
+     */
+    if (
+        bloquearModificacionPlan(
+            plan,
+            "cambiar_ruta"
+        )
+    ) {
+
+        return false;
     }
 
 
@@ -10616,6 +17985,9 @@ function cambiarRutaPlanificada(
 
         dibujarVehiculos();
     }
+
+
+    return true;
 }
 
 
@@ -10636,7 +18008,36 @@ function cambiarHoraPlanificacion(
 
 
     if (!plan) {
-        return;
+        return false;
+    }
+
+
+    /*
+     * B4 · la hora de salida forma parte del contenido
+     * confirmado: no se puede cambiar en una ruta confirmada
+     * (los horarios sí pueden recalcularse con ella).
+     */
+    if (
+        bloquearModificacionPlan(
+            plan,
+            "cambiar_hora_salida"
+        )
+    ) {
+
+        return false;
+    }
+
+
+    /*
+     * A-3a · si la hora de salida no cambia, evitar trabajo y
+     * guardados innecesarios.
+     */
+    if (
+        tipo === "salida" &&
+        valor === plan.horaSalida
+    ) {
+
+        return true;
     }
 
 
@@ -10646,12 +18047,291 @@ function cambiarHoraPlanificacion(
 
         plan.horaSalida =
             valor;
+
+
+        /*
+         * A-3a · recálculo automático de horarios cuando cambia
+         * la salida, usando las duraciones OSRM ya almacenadas.
+         * No se realizan peticiones OSRM ni se modifican
+         * geometría, distancias, paradas ni su orden.
+         */
+        if (
+            plan.calculosRuta &&
+            plan.calculosRuta.estado === "OK"
+        ) {
+
+            const resultadoTemporal =
+                calcularTiemposPlanificacionVehiculo(
+                    vehiculoId
+                );
+
+            /*
+             * A-3a · si el cálculo temporal falla, los horarios
+             * quedan en ERROR y se invalidan los anteriores.
+             */
+            if (
+                !resultadoTemporal ||
+                resultadoTemporal.estado !== "OK"
+            ) {
+
+                plan.horaRegresoEstimada = null;
+            }
+        }
     }
 
 
     marcarPlanificacionModificada(
         plan
     );
+
+
+    return true;
+}
+
+
+/* ============================================================
+   BLOQUE B4 · BLOQUEO DE MODIFICACIONES DE UNA RUTA CONFIRMADA
+   ------------------------------------------------------------
+   Regla única: mientras una planificación tenga una confirmación
+   vigente (CONFIRMADA) o inválida (INVALIDA, D-6), su CONTENIDO
+   —paradas, su orden, la ruta activa y la hora de salida— no
+   puede cambiar.
+
+   Las excepciones de D-5 (recalcular geometría, distancias,
+   duraciones y horarios) NO pasan por aquí: solo escriben datos
+   derivados (calculosRuta, calculosTemporales,
+   horaRegresoEstimada) y no tocan el contenido.
+
+   Este bloque nunca desconfirma ni modifica el historial: si algo
+   intenta cambiar el contenido, se rechaza y se informa.
+
+   El bloqueo es por PLAN (fecha + vehículo): otras fechas y otros
+   vehículos no se ven afectados.
+============================================================ */
+
+const ESTADOS_CONFIRMACION_BLOQUEANTES = [
+    "CONFIRMADA",
+    "INVALIDA",
+    "SIN_VERIFICAR"
+];
+
+
+/*
+ * Último intento de modificación rechazado (diagnóstico y
+ * pruebas). No altera ningún estado de la planificación.
+ */
+let ultimoBloqueoConfirmacion = null;
+
+
+function estadoConfirmacionParaBloqueo(plan) {
+
+    if (
+        !plan ||
+        !plan.confirmacion ||
+        typeof plan.confirmacion !== "object"
+    ) {
+
+        return "SIN_CONFIRMAR";
+    }
+
+
+    const estado =
+        textoHashPlanificacion(
+            plan.confirmacion.estado
+        ).toUpperCase();
+
+
+    return estado === ""
+        ? "SIN_CONFIRMAR"
+        : estado;
+}
+
+
+/*
+ * ¿El contenido de este plan está bloqueado? CONFIRMADA,
+ * INVALIDA (D-6) y SIN_VERIFICAR (no se pudo leer el estado).
+ * Una confirmación inválida permanece bloqueada hasta que el
+ * usuario la desconfirme explícitamente.
+ */
+function planConContenidoBloqueado(plan) {
+
+    return (
+        ESTADOS_CONFIRMACION_BLOQUEANTES.indexOf(
+            estadoConfirmacionParaBloqueo(plan)
+        ) !== -1
+    );
+}
+
+
+function motivoBloqueoModificacionPlan(plan) {
+
+    const estado =
+        estadoConfirmacionParaBloqueo(plan);
+
+
+    if (estado === "CONFIRMADA") {
+
+        return (
+            "La ruta está confirmada: su contenido no se puede " +
+            "modificar. Desconfírmala para editarla."
+        );
+    }
+
+
+    if (estado === "INVALIDA") {
+
+        return (
+            "La ruta está confirmada y su contenido ya no coincide " +
+            "con la confirmación: no se puede modificar mientras " +
+            "siga confirmada. Desconfírmala para editarla."
+        );
+    }
+
+
+    if (estado === "SIN_VERIFICAR") {
+
+        return (
+            "No se puede comprobar el estado de confirmación de la " +
+            "ruta. La edición y el guardado están bloqueados hasta " +
+            "que el servidor devuelva las confirmaciones."
+        );
+    }
+
+
+    return "";
+}
+
+
+function puedeModificarContenidoPlan(plan) {
+
+    return motivoBloqueoModificacionPlan(plan) === "";
+}
+
+
+/*
+ * Resultado estructurado del bloqueo: útil para la interfaz de
+ * B5/B6 y para las pruebas.
+ */
+function obtenerBloqueoConfirmacionPlan(plan, operacion) {
+
+    const motivo =
+        motivoBloqueoModificacionPlan(plan);
+
+
+    return {
+
+        bloqueado:
+            motivo !== "",
+
+        estado:
+            estadoConfirmacionParaBloqueo(plan),
+
+        motivo:
+            motivo,
+
+        operacion:
+            operacion
+                ? String(operacion)
+                : "",
+
+        fecha:
+            plan && plan.fecha
+                ? String(plan.fecha)
+                : "",
+
+        vehiculoId:
+            plan && plan.vehiculoId !== undefined
+                ? String(plan.vehiculoId)
+                : ""
+    };
+}
+
+
+function informarBloqueoModificacionPlan(motivo, opciones) {
+
+    if (!motivo) {
+        return;
+    }
+
+
+    if (
+        opciones &&
+        opciones.silencioso === true
+    ) {
+
+        console.warn(
+            motivo
+        );
+
+        return;
+    }
+
+
+    try {
+
+        if (
+            typeof mostrarNotificacionAviso ===
+            "function"
+        ) {
+
+            mostrarNotificacionAviso(
+                "error",
+                motivo
+            );
+
+            return;
+        }
+
+    } catch (error) {
+
+        /*
+         * Un fallo de presentación nunca puede romper la
+         * operación ni dejarla a medias.
+         */
+        console.warn(
+            "No se pudo mostrar el aviso de bloqueo.",
+            error
+        );
+    }
+
+
+    console.warn(
+        motivo
+    );
+}
+
+
+/*
+ * Guarda única de contenido. Devuelve true cuando la operación
+ * debe abortarse (y, salvo `silencioso`, informa al usuario).
+ * No modifica ni la planificación ni los avisos.
+ */
+function bloquearModificacionPlan(plan, operacion, opciones) {
+
+    const bloqueo =
+        obtenerBloqueoConfirmacionPlan(
+            plan,
+            operacion
+        );
+
+
+    if (!bloqueo.bloqueado) {
+
+        return false;
+    }
+
+
+    ultimoBloqueoConfirmacion =
+        bloqueo;
+
+
+    informarBloqueoModificacionPlan(
+        bloqueo.motivo,
+        opciones
+    );
+
+
+    return true;
 }
 
 
@@ -10664,7 +18344,23 @@ function marcarPlanificacionModificada(
 ) {
 
     if (!plan) {
-        return;
+        return false;
+    }
+
+
+    /*
+     * B4 · última barrera: aunque un llamador se saltara su
+     * propia guarda, una ruta confirmada no queda "modificada"
+     * ni programa autosave.
+     */
+    if (
+        bloquearModificacionPlan(
+            plan,
+            "marcar_modificacion"
+        )
+    ) {
+
+        return false;
     }
 
 
@@ -10787,6 +18483,9 @@ function marcarPlanificacionModificada(
      */
 
     programarAutosave(plan);
+
+
+    return true;
 }
 
 
@@ -11539,6 +19238,31 @@ async function guardarPlanificacionVehiculo(vehiculoId, opciones) {
     }
 
 
+    /*
+     * B4 · una ruta confirmada no se guarda: su contenido no
+     * puede cambiar. Se cancela cualquier espera pendiente y se
+     * conserva intacta la planificación (no se envía nada).
+     */
+    if (
+        bloquearModificacionPlan(
+            plan,
+            "guardar_planificacion",
+            { silencioso: automatico }
+        )
+    ) {
+
+        reiniciarRecuperacionVehiculo(vehiculoId);
+
+
+        return {
+            ok: false,
+            bloqueado: true,
+            motivo: "BLOQUEO_CONFIRMADA",
+            error: motivoBloqueoModificacionPlan(plan)
+        };
+    }
+
+
     if (guardandoPlanificacion) {
 
         return {
@@ -11714,6 +19438,35 @@ async function guardarPlanificacionVehiculo(vehiculoId, opciones) {
             typeof resultado === "object" &&
             resultado.ok === true
         ) {
+
+            /*
+             * B4 · RESPUESTA ANTIGUA: la ruta se confirmó mientras
+             * este POST estaba en vuelo. El snapshot enviado ya no
+             * describe el contenido confirmado, así que no se
+             * aplica nada (ni versiones, ni paradas persistidas, ni
+             * feedback de éxito) y el motor no reprograma envíos.
+             */
+            if (planConContenidoBloqueado(plan)) {
+
+                reiniciarRecuperacionVehiculo(vehiculoId);
+
+                console.warn(
+                    "Validación B4: respuesta de guardado " +
+                    "descartada para " + vehiculoId +
+                    " porque la ruta se confirmó durante el POST."
+                );
+
+
+                return {
+                    ok: false,
+                    obsoleto: true,
+                    bloqueado: true,
+                    motivo: "BLOQUEO_CONFIRMADA",
+                    error:
+                        "Respuesta de guardado descartada: la ruta " +
+                        "se confirmó durante el guardado"
+                };
+            }
 
             /*
              * FASE 3F.1 · P5 · comparación de versiones.
@@ -15034,7 +22787,14 @@ function limpiarEstadoLocalTrasBorrado(id, conservarEdiciones) {
         );
 
 
-        if (conservarEdiciones !== true) {
+        /*
+         * B4 · una ruta confirmada nunca se vacía por un borrado:
+         * su contenido solo puede cambiar desconfirmándola.
+         */
+        if (
+            conservarEdiciones !== true &&
+            !planConContenidoBloqueado(plan)
+        ) {
 
             plan.paradas = [];
 
@@ -15125,6 +22885,26 @@ async function solicitarBorradoPlanificacion(vehiculoId) {
         return {
             ok: false,
             error: "Planificación no encontrada"
+        };
+    }
+
+
+    /*
+     * B4 · eliminar_planificacion borra el contenido confirmado.
+     * Se bloquea en cliente (el backend responde además
+     * RUTA_CONFIRMADA): la única salida es desconfirmar.
+     */
+    if (
+        bloquearModificacionPlan(
+            plan,
+            "eliminar_planificacion"
+        )
+    ) {
+
+        return {
+            ok: false,
+            motivo: "BLOQUEO_CONFIRMADA",
+            error: motivoBloqueoModificacionPlan(plan)
         };
     }
 
@@ -16425,6 +24205,17 @@ function programarReintentoAutosave(vehiculoId) {
      */
     const planReintento = planificacionDia[id];
 
+    /*
+     * B4 · sin reintentos para una ruta confirmada: el trabajo
+     * pendiente no puede ser contenido confirmado.
+     */
+    if (planConContenidoBloqueado(planReintento)) {
+
+        cancelarReintentoAutosave(id);
+
+        return false;
+    }
+
     if (
         pausaCambioDia ||
         !planReintento ||
@@ -16491,6 +24282,17 @@ function dispararAutosaveVehiculo(vehiculoId, esReintento) {
 
 
     if (!plan || plan.modificado !== true) {
+
+        reiniciarRecuperacionVehiculo(id);
+        return;
+    }
+
+
+    /*
+     * B4 · un debounce o retry que vence después de confirmar la
+     * ruta no puede emitir POST ni reintentos.
+     */
+    if (planConContenidoBloqueado(plan)) {
 
         reiniciarRecuperacionVehiculo(id);
         return;
@@ -16612,6 +24414,15 @@ function recuperarAutosavePendiente(origen) {
 
 
             if (!plan || plan.modificado !== true) {
+                return;
+            }
+
+
+            /*
+             * B4 · ni online ni visibility reencolan una ruta
+             * confirmada.
+             */
+            if (planConContenidoBloqueado(plan)) {
                 return;
             }
 
@@ -16843,6 +24654,20 @@ function programarAutosave(plan) {
     }
 
 
+    /*
+     * B4 · una ruta confirmada no programa autosave: su contenido
+     * no puede cambiar, así que no hay nada que guardar.
+     */
+    if (planConContenidoBloqueado(plan)) {
+
+        cancelarEsperasAutosave(
+            String(plan.vehiculoId)
+        );
+
+        return;
+    }
+
+
     const vehiculoId =
         String(plan.vehiculoId);
 
@@ -16981,6 +24806,15 @@ function procesarColaAutosave() {
         }
 
 
+        /*
+         * B4 · un vehículo confirmado nunca sale por la cola; los
+         * demás siguen fluyendo con normalidad.
+         */
+        if (planConContenidoBloqueado(plan)) {
+            continue;
+        }
+
+
         if (!fechaPertenenciaPlan(plan)) {
             continue;
         }
@@ -17010,6 +24844,25 @@ function procesarColaAutosave() {
 function ejecutarAutosaveVehiculo(vehiculoId, opciones) {
 
     const id = String(vehiculoId);
+
+
+    /*
+     * B4 · tercera barrera del motor: aunque una entrada de la
+     * cola sobreviva, no se ejecuta para una ruta confirmada.
+     */
+    if (planConContenidoBloqueado(planificacionDia[id])) {
+
+        reiniciarRecuperacionVehiculo(id);
+
+        return Promise.resolve({
+            ok: false,
+            bloqueado: true,
+            motivo: "BLOQUEO_CONFIRMADA",
+            error:
+                "La ruta está confirmada: no se guardan " +
+                "modificaciones de contenido."
+        });
+    }
 
 
     /*
@@ -17238,6 +25091,3924 @@ window.reconciliarBorrado =
 window.bloqueoBorradoActivo =
     bloqueoBorradoActivo;
 
+/* ============================================================
+   BLOQUE B5 · CONFIRMACIÓN DE RUTAS · ESTADO, ANÁLISIS Y BOTÓN
+   ------------------------------------------------------------
+   Flujo independiente por fecha + vehículo (D-11): cada ruta se
+   valida, se guarda si hace falta y se confirma con su propia
+   petición. Una ruta bloqueada no impide confirmar las demás.
+
+   No se implementa aquí la desconfirmación (B6).
+
+   TOKEN (D-9): el valor no se guarda ni se versiona. Se toma de
+   window.CONFIG_CONFIRMACION_TOKEN (inyección en ejecución) o,
+   si no existe, de una entrada manual de SESIÓN que solo vive en
+   memoria (tokenConfirmacionSesion) y nunca se persiste.
+============================================================ */
+
+let confirmacionRutasEnCurso = false;
+
+const vehiculosConfirmacionEnCurso = {};
+
+let tokenConfirmacionSesion = "";
+
+let ultimoResultadoConfirmacionRutas = null;
+
+const TEXTO_TOKEN_CONFIRMACION_FALTANTE =
+    "Falta el token compartido de confirmación: no se ha enviado " +
+    "ninguna petición. Introduce el token de esta sesión para " +
+    "poder confirmar.";
+
+
+function obtenerUsuarioConfirmacionRutas() {
+
+    if (
+        typeof window !== "undefined" &&
+        window &&
+        typeof window.CONFIG_CONFIRMACION_USUARIO === "string"
+    ) {
+
+        return window.CONFIG_CONFIRMACION_USUARIO.trim();
+    }
+
+
+    /*
+     * Sin identidad autenticada: el usuario es informativo (D-9)
+     * y el backend lo admite vacío.
+     */
+    return "";
+}
+
+
+function obtenerTokenConfirmacionRutas() {
+
+    if (tokenConfirmacionSesion !== "") {
+
+        return tokenConfirmacionSesion;
+    }
+
+
+    if (
+        typeof API !== "undefined" &&
+        API &&
+        typeof API.obtenerTokenConfirmacion === "function"
+    ) {
+
+        const token =
+            API.obtenerTokenConfirmacion();
+
+
+        if (typeof token === "string") {
+
+            return token.trim();
+        }
+    }
+
+
+    if (
+        typeof window !== "undefined" &&
+        window &&
+        typeof window.CONFIG_CONFIRMACION_TOKEN === "string"
+    ) {
+
+        return window.CONFIG_CONFIRMACION_TOKEN.trim();
+    }
+
+
+    return "";
+}
+
+
+/*
+ * Entrada manual de sesión: NO se escribe en el repositorio, ni en
+ * localStorage, ni en logs. Solo memoria del navegador.
+ */
+function establecerTokenConfirmacionSesion(valor) {
+
+    const limpio =
+        typeof valor === "string"
+            ? valor.trim()
+            : "";
+
+
+    if (limpio === "") {
+
+        return false;
+    }
+
+
+    tokenConfirmacionSesion = limpio;
+
+    return true;
+}
+
+
+function solicitarTokenConfirmacionSesion() {
+
+    if (
+        typeof window === "undefined" ||
+        !window ||
+        typeof window.prompt !== "function"
+    ) {
+
+        return false;
+    }
+
+
+    const valor =
+        window.prompt(
+            "Token compartido de confirmación (solo para esta sesión):",
+            ""
+        );
+
+
+    return establecerTokenConfirmacionSesion(valor);
+}
+
+
+function textoEstadoConfirmacionRuta(plan) {
+
+    const estado =
+        estadoConfirmacionParaBloqueo(plan);
+
+
+    if (estado === "CONFIRMADA") {
+
+        return "Confirmada";
+    }
+
+
+    if (estado === "INVALIDA") {
+
+        return "Confirmación inválida";
+    }
+
+
+    if (estado === "SIN_VERIFICAR") {
+
+        return "Sin verificar";
+    }
+
+
+    return "Sin confirmar";
+}
+
+
+function bloquesDeValidacionRuta(validacion) {
+
+    const lista = [];
+
+
+    (
+        validacion &&
+        Array.isArray(validacion.errores)
+            ? validacion.errores
+            : []
+    ).forEach(
+        function(error) {
+
+            if (!error) {
+                return;
+            }
+
+
+            lista.push({
+                codigo:
+                    error.codigo || "BLOQUEO",
+                texto:
+                    error.motivo || "Bloqueo sin detalle."
+            });
+        }
+    );
+
+
+    return lista;
+}
+
+
+/*
+ * Análisis de TODAS las rutas de la fecha cargada, cada una con
+ * su estado de confirmación y sus bloqueos. Solo lectura.
+ */
+function analizarConfirmacionDia() {
+
+    const fecha =
+        normalizarFechaConfirmacionPlan(
+            fechaServidor
+        );
+
+    const rutas = [];
+
+
+    Object.keys(planificacionDia).forEach(
+        function(vehiculoId) {
+
+            const plan =
+                planificacionDia[vehiculoId];
+
+
+            if (!plan) {
+                return;
+            }
+
+
+            const estado =
+                estadoConfirmacionParaBloqueo(plan);
+
+            const validacion =
+                validarPlanParaConfirmar(
+                    plan,
+                    { avisos: obtenerTodosAvisos() }
+                );
+
+
+            const bloqueos =
+                bloquesDeValidacionRuta(validacion);
+
+            let motivoNoElegible = "";
+
+
+            if (estado === "CONFIRMADA") {
+
+                motivoNoElegible =
+                    "La ruta ya está confirmada.";
+
+            } else if (estado === "INVALIDA") {
+
+                motivoNoElegible =
+                    "Su confirmación no coincide con el contenido " +
+                    "actual: requiere desconfirmación explícita.";
+
+            } else if (!validacion.ok) {
+
+                motivoNoElegible =
+                    "La ruta tiene bloqueos pendientes de corregir.";
+            }
+
+
+            rutas.push({
+
+                vehiculoId:
+                    String(vehiculoId),
+
+                plan:
+                    plan,
+
+                fecha:
+                    normalizarFechaConfirmacionPlan(plan.fecha),
+
+                estado:
+                    estado,
+
+                estadoTexto:
+                    textoEstadoConfirmacionRuta(plan),
+
+                confirmadaEn:
+                    plan.confirmacion && plan.confirmacion.confirmadaEn
+                        ? String(plan.confirmacion.confirmadaEn)
+                        : "",
+
+                rutaTexto:
+                    obtenerTextoRutaPlan(plan.rutaActiva),
+
+                horaSalida:
+                    plan.horaSalida ? String(plan.horaSalida) : "",
+
+                totalParadas:
+                    Array.isArray(plan.paradas)
+                        ? plan.paradas.length
+                        : 0,
+
+                validacion:
+                    validacion,
+
+                bloqueos:
+                    bloqueos,
+
+                avisos:
+                    Array.isArray(validacion && validacion.avisosAfectados)
+                        ? validacion.avisosAfectados
+                        : [],
+
+                elegible:
+                    motivoNoElegible === "",
+
+                motivoNoElegible:
+                    motivoNoElegible
+            });
+        }
+    );
+
+
+    return {
+        fecha: fecha,
+        rutas: rutas,
+        resumen: resumirConfirmacionRutas(rutas)
+    };
+}
+
+
+function resumirConfirmacionRutas(rutas) {
+
+    const resumen = {
+        total: 0,
+        confirmadas: 0,
+        invalidas: 0,
+        pendientes: 0,
+        bloqueadas: 0,
+        elegibles: 0
+    };
+
+
+    (Array.isArray(rutas) ? rutas : []).forEach(
+        function(ruta) {
+
+            resumen.total += 1;
+
+
+            if (ruta.estado === "CONFIRMADA") {
+                resumen.confirmadas += 1;
+            } else if (ruta.estado === "INVALIDA") {
+                resumen.invalidas += 1;
+            } else {
+                resumen.pendientes += 1;
+            }
+
+
+            if (ruta.elegible) {
+                resumen.elegibles += 1;
+            } else if (!ruta.bloqueos || ruta.bloqueos.length > 0) {
+                resumen.bloqueadas += 1;
+            }
+        }
+    );
+
+
+    return resumen;
+}
+
+
+function resumirConfirmacionDia() {
+
+    return resumirConfirmacionRutas(
+        analizarConfirmacionDia().rutas
+    );
+}
+
+
+function textoBotonConfirmarRutas(resumen) {
+
+    if (confirmacionRutasEnCurso) {
+
+        return "Validando la planificación…";
+    }
+
+
+    if (!resumen || resumen.total === 0) {
+
+        return "Sin rutas para la fecha";
+    }
+
+
+    if (resumen.invalidas > 0) {
+
+        return resumen.invalidas === 1
+            ? "1 ruta con confirmación inválida"
+            : resumen.invalidas + " rutas con confirmación inválida";
+    }
+
+
+    if (resumen.pendientes === 0) {
+
+        return "Todas confirmadas (" +
+            resumen.confirmadas + "/" + resumen.total + ")";
+    }
+
+
+    return resumen.pendientes + " de " + resumen.total +
+        " sin confirmar";
+}
+
+
+/*
+ * Mantiene el botón «Confirmar rutas» con el estado real. Nunca
+ * cambia su texto principal (spec 10.1): solo el subtítulo y el
+ * estado deshabilitado mientras hay una operación en curso.
+ */
+function actualizarBotonConfirmarRutas() {
+
+    if (typeof document === "undefined" || !document) {
+
+        return null;
+    }
+
+
+    const boton =
+        document.getElementById(
+            "accion-confirmar"
+        );
+
+
+    if (!boton) {
+
+        return null;
+    }
+
+
+    const resumen =
+        resumirConfirmacionDia();
+
+
+    boton.disabled =
+        confirmacionRutasEnCurso === true;
+
+    boton.setAttribute(
+        "aria-busy",
+        confirmacionRutasEnCurso ? "true" : "false"
+    );
+
+
+    const detalle =
+        typeof boton.querySelector === "function"
+            ? boton.querySelector("small")
+            : null;
+
+
+    if (detalle) {
+
+        detalle.textContent =
+            textoBotonConfirmarRutas(resumen);
+    }
+
+
+    return resumen;
+}
+
+
+/* ============================================================
+   B5 · DIÁLOGOS
+   ------------------------------------------------------------
+   Mismo patrón visual que el resto de diálogos de planificación
+   (fondo oscuro + panel blanco + acciones alineadas a la
+   derecha). Rol de diálogo, modal, Escape disponible cuando no
+   hay una operación en curso y foco devuelto al cerrar.
+============================================================ */
+
+function crearMarcoDialogoConfirmacion(titulo, subtitulo, alEscape) {
+
+    if (
+        typeof document === "undefined" ||
+        !document ||
+        !document.body
+    ) {
+
+        return null;
+    }
+
+
+    const focoPrevio =
+        document.activeElement || null;
+
+    const fondo =
+        document.createElement("div");
+
+    fondo.id =
+        "dialogo-confirmacion-rutas";
+
+    fondo.setAttribute(
+        "role",
+        "dialog"
+    );
+
+    fondo.setAttribute(
+        "aria-modal",
+        "true"
+    );
+
+    fondo.setAttribute(
+        "aria-label",
+        titulo
+    );
+
+    fondo.style.cssText =
+        "position:fixed;inset:0;z-index:10006;" +
+        "background:rgba(0,0,0,0.65);display:flex;" +
+        "align-items:center;justify-content:center;padding:16px;";
+
+
+    const panel =
+        document.createElement("div");
+
+    panel.style.cssText =
+        "background:#fff;color:#222;max-width:760px;width:100%;" +
+        "max-height:85vh;overflow:auto;border-radius:12px;" +
+        "padding:20px;box-shadow:0 10px 30px rgba(0,0,0,0.35);";
+
+
+    const cabecera =
+        document.createElement("h2");
+
+    cabecera.textContent =
+        titulo;
+
+    cabecera.style.cssText =
+        "margin:0 0 6px 0;font-size:1.25rem;";
+
+    panel.appendChild(
+        cabecera
+    );
+
+
+    if (subtitulo) {
+
+        const sub =
+            document.createElement("p");
+
+        sub.textContent =
+            subtitulo;
+
+        sub.style.cssText =
+            "margin:0 0 14px 0;line-height:1.45;opacity:0.85;";
+
+        panel.appendChild(
+            sub
+        );
+    }
+
+
+    const contenido =
+        document.createElement("div");
+
+    panel.appendChild(
+        contenido
+    );
+
+
+    const acciones =
+        document.createElement("div");
+
+    acciones.style.cssText =
+        "display:flex;gap:10px;justify-content:flex-end;" +
+        "flex-wrap:wrap;margin-top:16px;";
+
+    panel.appendChild(
+        acciones
+    );
+
+
+    fondo.appendChild(
+        panel
+    );
+
+    document.body.appendChild(
+        fondo
+    );
+
+
+    const overflowPrevio =
+        document.body.style
+            ? document.body.style.overflow
+            : "";
+
+
+    if (document.body.style) {
+
+        document.body.style.overflow =
+            "hidden";
+    }
+
+
+    let cerrado = false;
+
+
+    function manejarTecla(evento) {
+
+        if (!evento || evento.key !== "Escape") {
+            return;
+        }
+
+
+        if (confirmacionRutasEnCurso) {
+
+            return;
+        }
+
+
+        evento.preventDefault();
+
+
+        if (typeof alEscape === "function") {
+
+            alEscape();
+
+            return;
+        }
+    }
+
+
+    document.addEventListener(
+        "keydown",
+        manejarTecla
+    );
+
+
+    function cerrar() {
+
+        if (cerrado) {
+            return;
+        }
+
+
+        cerrado = true;
+
+
+        try {
+
+            document.removeEventListener(
+                "keydown",
+                manejarTecla
+            );
+
+        } catch (error) {
+
+            /* la limpieza nunca puede romper el flujo */
+        }
+
+
+        if (fondo.parentNode) {
+
+            fondo.parentNode.removeChild(
+                fondo
+            );
+        }
+
+
+        if (document.body.style) {
+
+            document.body.style.overflow =
+                overflowPrevio || "";
+        }
+
+
+        try {
+
+            if (
+                focoPrevio &&
+                typeof focoPrevio.focus === "function"
+            ) {
+
+                focoPrevio.focus();
+            }
+
+        } catch (error) {
+
+            /* el foco es una mejora, no un requisito del flujo */
+        }
+    }
+
+
+    return {
+        fondo: fondo,
+        panel: panel,
+        contenido: contenido,
+        acciones: acciones,
+        cerrar: cerrar
+    };
+}
+
+
+function crearBotonDialogoConfirmacion(texto, primario, alPulsar) {
+
+    const boton =
+        document.createElement("button");
+
+    boton.type =
+        "button";
+
+    boton.textContent =
+        texto;
+
+    boton.style.cssText = primario
+        ? "background:#15803d;color:#fff;border:0;" +
+          "border-radius:8px;padding:10px 14px;font-weight:600;" +
+          "cursor:pointer;"
+        : "background:#eef1f4;color:#263238;border:1px solid #c7ced4;" +
+          "border-radius:8px;padding:10px 14px;font-weight:600;" +
+          "cursor:pointer;";
+
+
+    boton.addEventListener(
+        "click",
+        function() {
+
+            alPulsar();
+        }
+    );
+
+
+    return boton;
+}
+
+
+function crearBloqueTextoDialogoConfirmacion(texto, estilo) {
+
+    const parrafo =
+        document.createElement("p");
+
+    parrafo.textContent =
+        texto;
+
+    parrafo.style.cssText =
+        estilo || "margin:0 0 10px 0;line-height:1.45;";
+
+
+    return parrafo;
+}
+
+
+function crearListaDialogoConfirmacion(elementos) {
+
+    const lista =
+        document.createElement("ul");
+
+    lista.style.cssText =
+        "margin:0 0 12px 0;padding-left:20px;line-height:1.5;";
+
+
+    elementos.forEach(
+        function(elemento) {
+
+            const item =
+                document.createElement("li");
+
+            item.textContent =
+                elemento;
+
+            lista.appendChild(
+                item
+            );
+        }
+    );
+
+
+    return lista;
+}
+
+
+/*
+ * Diálogo 1 · resumen de la validación de cada ruta.
+ * Resuelve "confirmar", "reintentar" o "cerrar".
+ */
+function mostrarDialogoResumenConfirmacionRutas(analisis) {
+
+    return new Promise(
+        function(resolve) {
+
+            let terminado = false;
+
+
+            function terminar(valor) {
+
+                if (terminado) {
+                    return;
+                }
+
+
+                terminado = true;
+
+                marco.cerrar();
+
+                resolve(valor);
+            }
+
+
+            const marco =
+                crearMarcoDialogoConfirmacion(
+                    "Confirmar rutas",
+                    "Fecha de trabajo: " +
+                        (analisis.fecha || "sin fecha") +
+                        ". Cada vehículo se confirma de forma " +
+                        "independiente.",
+                    function() {
+                        terminar("cerrar");
+                    }
+                );
+
+
+            if (!marco) {
+
+                resolve("cerrar");
+
+                return;
+            }
+
+
+            const elegibles =
+                analisis.rutas.filter(
+                    function(ruta) {
+                        return ruta.elegible;
+                    }
+                );
+
+
+            if (analisis.rutas.length === 0) {
+
+                marco.contenido.appendChild(
+                    crearBloqueTextoDialogoConfirmacion(
+                        "No hay ninguna ruta cargada para la fecha " +
+                            (analisis.fecha || "seleccionada") + "."
+                    )
+                );
+            }
+
+
+            analisis.rutas.forEach(
+                function(ruta) {
+
+                    const bloque =
+                        document.createElement("div");
+
+                    bloque.style.cssText =
+                        "border:1px solid #e1e5e9;border-radius:8px;" +
+                        "padding:12px;margin:0 0 12px 0;";
+
+
+                    const titulo =
+                        document.createElement("p");
+
+                    titulo.style.cssText =
+                        "margin:0 0 6px 0;font-weight:700;";
+
+                    titulo.textContent =
+                        "Vehículo " + ruta.vehiculoId +
+                        " · " + ruta.estadoTexto +
+                        " · " + ruta.rutaTexto +
+                        " · " + ruta.totalParadas + " paradas" +
+                        (ruta.horaSalida
+                            ? " · salida " + ruta.horaSalida
+                            : "");
+
+                    bloque.appendChild(
+                        titulo
+                    );
+
+
+                    if (
+                        ruta.estado === "CONFIRMADA" &&
+                        ruta.confirmadaEn
+                    ) {
+
+                        bloque.appendChild(
+                            crearBloqueTextoDialogoConfirmacion(
+                                "Confirmada el " + ruta.confirmadaEn + ".",
+                                "margin:0 0 6px 0;line-height:1.45;opacity:0.85;"
+                            )
+                        );
+                    }
+
+
+                    if (ruta.motivoNoElegible) {
+
+                        bloque.appendChild(
+                            crearBloqueTextoDialogoConfirmacion(
+                                ruta.motivoNoElegible,
+                                "margin:0 0 6px 0;line-height:1.45;"
+                            )
+                        );
+                    }
+
+
+                    if (ruta.bloqueos.length > 0) {
+
+                        bloque.appendChild(
+                            crearListaDialogoConfirmacion(
+                                ruta.bloqueos.map(
+                                    function(bloqueo) {
+                                        return bloqueo.codigo + ": " + bloqueo.texto;
+                                    }
+                                )
+                            )
+                        );
+                    }
+
+
+                    if (ruta.avisos.length > 0) {
+
+                        bloque.appendChild(
+                            crearBloqueTextoDialogoConfirmacion(
+                                "Avisos afectados:",
+                                "margin:0 0 4px 0;font-weight:600;"
+                            )
+                        );
+
+
+                        bloque.appendChild(
+                            crearListaDialogoConfirmacion(
+                                ruta.avisos.map(
+                                    function(aviso) {
+
+                                        return "Aviso " + aviso.avisoId +
+                                            " (parada " + aviso.orden + ")" +
+                                            ": " + aviso.motivo +
+                                            (aviso.estado
+                                                ? " · estado " + aviso.estado
+                                                : "") +
+                                            (aviso.vehiculoId
+                                                ? " · vehículo " + aviso.vehiculoId
+                                                : "");
+                                    }
+                                )
+                            )
+                        );
+                    }
+
+
+                    marco.contenido.appendChild(
+                        bloque
+                    );
+                }
+            );
+
+
+            marco.acciones.appendChild(
+                crearBotonDialogoConfirmacion(
+                    "Volver",
+                    false,
+                    function() {
+                        terminar("cerrar");
+                    }
+                )
+            );
+
+
+            if (analisis.rutas.length > 0) {
+
+                marco.acciones.appendChild(
+                    crearBotonDialogoConfirmacion(
+                        "Reintentar validación",
+                        false,
+                        function() {
+                            terminar("reintentar");
+                        }
+                    )
+                );
+            }
+
+
+            if (elegibles.length > 0) {
+
+                marco.acciones.appendChild(
+                    crearBotonDialogoConfirmacion(
+                        "Continuar con " + elegibles.length +
+                            (elegibles.length === 1 ? " ruta" : " rutas"),
+                        true,
+                        function() {
+                            terminar("confirmar");
+                        }
+                    )
+                );
+            }
+
+
+            const enfocable =
+                marco.acciones.lastChild;
+
+
+            if (enfocable && typeof enfocable.focus === "function") {
+
+                enfocable.focus();
+            }
+        }
+    );
+}
+
+
+/*
+ * Diálogo 2 · confirmación explícita del operador con las rutas
+ * exactas que se van a confirmar.
+ */
+function mostrarDialogoConfirmacionFinalRutas(elegibles, fecha) {
+
+    return new Promise(
+        function(resolve) {
+
+            let terminado = false;
+
+
+            function terminar(valor) {
+
+                if (terminado) {
+                    return;
+                }
+
+
+                terminado = true;
+
+                marco.cerrar();
+
+                resolve(valor);
+            }
+
+
+            const marco =
+                crearMarcoDialogoConfirmacion(
+                    "Confirmar rutas",
+                    "Fecha: " + (fecha || "sin fecha") + ".",
+                    function() {
+                        terminar(false);
+                    }
+                );
+
+
+            if (!marco) {
+
+                resolve(false);
+
+                return;
+            }
+
+
+            marco.contenido.appendChild(
+                crearBloqueTextoDialogoConfirmacion(
+                    "Se van a confirmar estas rutas:"
+                )
+            );
+
+
+            marco.contenido.appendChild(
+                crearListaDialogoConfirmacion(
+                    elegibles.map(
+                        function(ruta) {
+
+                            return "Vehículo " + ruta.vehiculoId +
+                                " · " + ruta.rutaTexto +
+                                " · " + ruta.totalParadas + " paradas" +
+                                (ruta.horaSalida
+                                    ? " · salida " + ruta.horaSalida
+                                    : "");
+                        }
+                    )
+                )
+            );
+
+
+            marco.contenido.appendChild(
+                crearBloqueTextoDialogoConfirmacion(
+                    "Al confirmar, el contenido de la ruta queda " +
+                        "bloqueado para edición hasta su desconfirmación.",
+                    "margin:0;line-height:1.45;opacity:0.85;"
+                )
+            );
+
+
+            marco.acciones.appendChild(
+                crearBotonDialogoConfirmacion(
+                    "Cancelar",
+                    false,
+                    function() {
+                        terminar(false);
+                    }
+                )
+            );
+
+
+            marco.acciones.appendChild(
+                crearBotonDialogoConfirmacion(
+                    "Confirmar",
+                    true,
+                    function() {
+                        terminar(true);
+                    }
+                )
+            );
+
+
+            const enfocable =
+                marco.acciones.lastChild;
+
+
+            if (enfocable && typeof enfocable.focus === "function") {
+
+                enfocable.focus();
+            }
+        }
+    );
+}
+
+
+/*
+ * Diálogo 3 · resultado: qué se ha confirmado, qué está
+ * bloqueado y qué no se ha procesado. Nunca declara un éxito no
+ * verificado (los resultados inciertos van en «no procesadas»).
+ */
+function mostrarDialogoResultadoConfirmacionRutas(resultado, fecha) {
+
+    return new Promise(
+        function(resolve) {
+
+            let terminado = false;
+
+
+            function terminar() {
+
+                if (terminado) {
+                    return;
+                }
+
+
+                terminado = true;
+
+                marco.cerrar();
+
+                resolve();
+            }
+
+
+            const marco =
+                crearMarcoDialogoConfirmacion(
+                    "Resultado de la confirmación",
+                    "Fecha: " + (fecha || "sin fecha") + ".",
+                    terminar
+                );
+
+
+            if (!marco) {
+
+                resolve();
+
+                return;
+            }
+
+
+            function agregarGrupo(titulo, elementos, vacio) {
+
+                marco.contenido.appendChild(
+                    crearBloqueTextoDialogoConfirmacion(
+                        titulo,
+                        "margin:0 0 4px 0;font-weight:700;"
+                    )
+                );
+
+
+                marco.contenido.appendChild(
+                    crearListaDialogoConfirmacion(
+                        elementos.length > 0
+                            ? elementos
+                            : [vacio]
+                    )
+                );
+            }
+
+
+            agregarGrupo(
+                "Confirmadas",
+                resultado.confirmadas.map(
+                    function(item) {
+
+                        return "Vehículo " + item.vehiculoId +
+                            (item.confirmadaEn
+                                ? " · confirmada el " + item.confirmadaEn
+                                : "") +
+                            (item.nota ? " · " + item.nota : "");
+                    }
+                ),
+                "Ninguna ruta confirmada."
+            );
+
+
+            agregarGrupo(
+                "Bloqueadas",
+                resultado.bloqueadas.map(
+                    function(item) {
+
+                        return "Vehículo " + item.vehiculoId +
+                            " · " + (item.codigo || "BLOQUEO") +
+                            ": " + (item.mensaje || "Bloqueo sin detalle.");
+                    }
+                ),
+                "Ninguna ruta bloqueada."
+            );
+
+
+            agregarGrupo(
+                "No procesadas",
+                resultado.noProcesadas.map(
+                    function(item) {
+
+                        return "Vehículo " + item.vehiculoId +
+                            " · " + (item.codigo || "NO_PROCESADA") +
+                            ": " + (item.mensaje || "Sin detalle.");
+                    }
+                ),
+                "Ninguna ruta pendiente."
+            );
+
+
+            const hayTokenPendiente =
+                resultado.noProcesadas.some(
+                    function(item) {
+                        return item.codigo === "SIN_TOKEN";
+                    }
+                );
+
+
+            if (hayTokenPendiente) {
+
+                marco.contenido.appendChild(
+                    crearBloqueTextoDialogoConfirmacion(
+                        "El token solo se guarda en la memoria de la " +
+                            "sesión actual: no se escribe en el proyecto.",
+                        "margin:0;line-height:1.45;opacity:0.85;"
+                    )
+                );
+
+
+                marco.acciones.appendChild(
+                    crearBotonDialogoConfirmacion(
+                        "Introducir token de sesión",
+                        false,
+                        function() {
+
+                            if (solicitarTokenConfirmacionSesion()) {
+
+                                terminar();
+
+                                return;
+                            }
+
+
+                            terminar();
+                        }
+                    )
+                );
+            }
+
+
+            marco.acciones.appendChild(
+                crearBotonDialogoConfirmacion(
+                    "Cerrar",
+                    true,
+                    terminar
+                )
+            );
+
+
+            const cerrar =
+                marco.acciones.lastChild;
+
+
+            if (cerrar && typeof cerrar.focus === "function") {
+
+                cerrar.focus();
+            }
+        }
+    );
+}
+
+
+/*
+ * Aviso simple (sin rutas que mostrar).
+ */
+function mostrarDialogoAvisoConfirmacionRutas(titulo, texto) {
+
+    return new Promise(
+        function(resolve) {
+
+            let terminado = false;
+
+
+            function terminar() {
+
+                if (terminado) {
+                    return;
+                }
+
+
+                terminado = true;
+
+                marco.cerrar();
+
+                resolve();
+            }
+
+
+            const marco =
+                crearMarcoDialogoConfirmacion(
+                    titulo,
+                    "",
+                    terminar
+                );
+
+
+            if (!marco) {
+
+                resolve();
+
+                return;
+            }
+
+
+            marco.contenido.appendChild(
+                crearBloqueTextoDialogoConfirmacion(
+                    texto,
+                    "margin:0;line-height:1.45;"
+                )
+            );
+
+
+            marco.acciones.appendChild(
+                crearBotonDialogoConfirmacion(
+                    "Cerrar",
+                    true,
+                    terminar
+                )
+            );
+
+
+            const cerrar =
+                marco.acciones.lastChild;
+
+
+            if (cerrar && typeof cerrar.focus === "function") {
+
+                cerrar.focus();
+            }
+        }
+    );
+}
+
+
+/* ============================================================
+   B5 · FLUJO DE CONFIRMACIÓN
+============================================================ */
+
+function resultadoRuta(estado, plan, extra) {
+
+    return Object.assign(
+        {
+            estado: estado,
+            vehiculoId:
+                plan && plan.vehiculoId !== undefined
+                    ? String(plan.vehiculoId)
+                    : "",
+            fecha:
+                plan
+                    ? normalizarFechaConfirmacionPlan(plan.fecha)
+                    : "",
+            codigo: "",
+            mensaje: "",
+            confirmadaEn: "",
+            nota: ""
+        },
+        extra || {}
+    );
+}
+
+
+/*
+ * Aplica al modelo la confirmación que el BACKEND ha aceptado. Es
+ * el único punto que cambia plan.confirmacion en el flujo.
+ */
+function aplicarConfirmacionBackendPlan(plan, respuesta) {
+
+    const fila = {
+        fecha: respuesta.fecha,
+        vehiculo_id: respuesta.vehiculo_id,
+        estado: "SI",
+        confirmada_en: respuesta.confirmada_en,
+        confirmada_por: respuesta.confirmada_por,
+        ruta_id: respuesta.ruta_id,
+        hora_salida: respuesta.hora_salida,
+        paradas_hash: respuesta.paradas_hash,
+        paradas_total: respuesta.paradas_total
+    };
+
+
+    const normalizada =
+        normalizarConfirmacionRecibida(
+            fila
+        );
+
+
+    if (!normalizada) {
+
+        return plan.confirmacion || null;
+    }
+
+
+    plan.confirmacion =
+        construirConfirmacionPlan(
+            plan,
+            normalizada,
+            calcularHashPlan(plan)
+        );
+
+
+    plan.confirmacion.ciclo =
+        Number.isFinite(Number(respuesta.ciclo))
+            ? Number(respuesta.ciclo)
+            : plan.confirmacion.ciclo;
+
+
+    plan.confirmacion.eventoId =
+        typeof respuesta.evento_id === "string" &&
+        respuesta.evento_id !== ""
+            ? respuesta.evento_id
+            : plan.confirmacion.eventoId;
+
+
+    plan.confirmacion.confirmacionIdRef =
+        typeof respuesta.confirmacion_id_ref === "string"
+            ? respuesta.confirmacion_id_ref
+            : plan.confirmacion.confirmacionIdRef;
+
+
+    plan.confirmacion.origenEstado = "HISTORIAL";
+
+
+    return plan.confirmacion;
+}
+
+
+function esResultadoInciertoConfirmacion(respuesta) {
+
+    if (!respuesta || typeof respuesta !== "object") {
+
+        return true;
+    }
+
+
+    if (
+        respuesta.timeout === true ||
+        respuesta.incierto === true
+    ) {
+
+        return true;
+    }
+
+
+    const codigo =
+        typeof respuesta.codigo === "string"
+            ? respuesta.codigo.toUpperCase()
+            : "";
+
+
+    return (
+        codigo === "RESULTADO_DESCONOCIDO" ||
+        codigo === "RED" ||
+        codigo === "RESPUESTA_INVALIDA" ||
+        codigo.indexOf("HTTP_5") === 0
+    );
+}
+
+
+/*
+ * Tras un resultado incierto NO se supone nada: se consulta el
+ * estado real de las confirmaciones antes de permitir otro
+ * intento (spec 7.5 y punto 9 del flujo).
+ */
+async function verificarConfirmacionEnServidor(plan, hashEsperado) {
+
+    let consulta = null;
+
+
+    try {
+
+        /*
+         * B6.1 · se consulta la fecha CONCRETA del plan (no solo la
+         * del servidor), también tras un resultado incierto.
+         */
+        consulta =
+            await API.obtenerConfirmaciones(
+                plan.fecha
+            );
+
+    } catch (error) {
+
+        return {
+            estado: "SIN_VERIFICAR",
+            error:
+                error && error.message
+                    ? error.message
+                    : "Error consultando las confirmaciones"
+        };
+    }
+
+
+    if (!consulta || consulta.ok !== true) {
+
+        return {
+            estado: "SIN_VERIFICAR",
+            error:
+                consulta && consulta.error
+                    ? consulta.error
+                    : "El servidor no ha devuelto las confirmaciones"
+        };
+    }
+
+
+    /*
+     * B6.1 · la selección usa la política única (historial primero),
+     * la misma que el backend.
+     */
+    const encontrada =
+        seleccionarConfirmacionVigente(
+            consulta.confirmaciones,
+            plan.fecha,
+            plan.vehiculoId
+        );
+
+
+    if (!encontrada || encontrada.estado !== "SI") {
+
+        return { estado: "NO_CONFIRMADA" };
+    }
+
+
+    if (encontrada.paradasHash !== hashEsperado) {
+
+        return {
+            estado: "CONFLICTO",
+            motivo:
+                "El servidor tiene esta ruta confirmada con otro " +
+                "contenido. Desconfírmala antes de volver a confirmar."
+        };
+    }
+
+
+    plan.confirmacion =
+        construirConfirmacionPlan(
+            plan,
+            encontrada,
+            calcularHashPlan(plan)
+        );
+
+
+    return {
+        estado: "CONFIRMADA",
+        confirmacion: plan.confirmacion
+    };
+}
+
+
+/*
+ * Validación de CONTENIDO (sin exigir todavía el guardado): se usa
+ * antes de guardar, porque un plan con cambios pendientes falla
+ * legítimamente el validador de guardado y debe poder guardarse
+ * primero (D-4).
+ */
+function validarContenidoPlanParaConfirmar(plan, opciones) {
+
+    const errores = [];
+
+    const avisosAfectados = [];
+
+
+    function acumular(resultado) {
+
+        if (!resultado || resultado.ok === true) {
+            return;
+        }
+
+
+        errores.push({
+            codigo: resultado.codigo,
+            motivo: resultado.motivo,
+            detalle: resultado.detalle
+        });
+
+
+        (resultado.avisos || []).forEach(
+            function(aviso) {
+
+                avisosAfectados.push(aviso);
+            }
+        );
+    }
+
+
+    acumular(
+        validarParadasPlanParaConfirmar(
+            plan
+        )
+    );
+
+
+    if (plan) {
+
+        acumular(
+            validarIntegridadParadasPlanParaConfirmar(
+                plan
+            )
+        );
+
+        acumular(
+            validarCalculoPlanParaConfirmar(
+                plan
+            )
+        );
+
+        acumular(
+            validarAvisosPlanParaConfirmar(
+                plan,
+                opciones
+            )
+        );
+    }
+
+
+    return {
+        ok: errores.length === 0,
+        codigo: errores.length > 0
+            ? errores[0].codigo
+            : "OK",
+        errores: errores,
+        avisosAfectados: avisosAfectados
+    };
+}
+
+
+/*
+ * Confirma UNA ruta. Devuelve siempre un resultado estructurado;
+ * nunca modifica paradas, orden, avisos ni el historial. El
+ * modelo plan.confirmacion solo cambia con un éxito del backend
+ * (o con la verificación posterior de un resultado incierto).
+ */
+async function confirmarRutaPlanificacion(vehiculoId) {
+
+    const id =
+        String(vehiculoId);
+
+    const plan =
+        planificacionDia[id];
+
+
+    if (!plan) {
+
+        return resultadoRuta(
+            "NO_PROCESADA",
+            null,
+            {
+                vehiculoId: id,
+                codigo: "SIN_PLAN",
+                mensaje: "No existe la planificación de este vehículo."
+            }
+        );
+    }
+
+
+    if (vehiculosConfirmacionEnCurso[id] === true) {
+
+        return resultadoRuta(
+            "NO_PROCESADA",
+            plan,
+            {
+                codigo: "EN_CURSO",
+                mensaje:
+                    "Ya hay una confirmación en curso para esta ruta."
+            }
+        );
+    }
+
+
+    vehiculosConfirmacionEnCurso[id] = true;
+
+
+    try {
+
+        /*
+         * 1. Estado de confirmación y validación de contenido con
+         * los validadores de B3 (sin exigir aún el guardado).
+         */
+        const estado =
+            estadoConfirmacionParaBloqueo(plan);
+
+
+        if (estado === "CONFIRMADA") {
+
+            return resultadoRuta(
+                "YA_CONFIRMADA",
+                plan,
+                {
+                    codigo: "CONFIRMADA",
+                    mensaje: "La ruta ya estaba confirmada.",
+                    nota: "ya estaba confirmada",
+                    confirmadaEn:
+                        plan.confirmacion && plan.confirmacion.confirmadaEn
+                            ? String(plan.confirmacion.confirmadaEn)
+                            : ""
+                }
+            );
+        }
+
+
+        if (estado === "INVALIDA") {
+
+            return resultadoRuta(
+                "BLOQUEADA",
+                plan,
+                {
+                    codigo: "CONFIRMACION_INVALIDA",
+                    mensaje:
+                        motivoBloqueoModificacionPlan(plan)
+                }
+            );
+        }
+
+
+        let validacion =
+            validarContenidoPlanParaConfirmar(
+                plan,
+                { avisos: obtenerTodosAvisos() }
+            );
+
+
+        if (!validacion.ok) {
+
+            return resultadoRuta(
+                "BLOQUEADA",
+                plan,
+                {
+                    codigo: validacion.codigo,
+                    mensaje: validacion.errores.length > 0
+                        ? validacion.errores[0].motivo
+                        : "La ruta no supera la validación previa.",
+                    validacion: validacion
+                }
+            );
+        }
+
+
+        /*
+         * Token antes de tocar nada: sin autorización no se emite
+         * ninguna petición (D-9).
+         */
+        const token =
+            obtenerTokenConfirmacionRutas();
+
+
+        if (token === "") {
+
+            return resultadoRuta(
+                "NO_PROCESADA",
+                plan,
+                {
+                    codigo: "SIN_TOKEN",
+                    mensaje: TEXTO_TOKEN_CONFIRMACION_FALTANTE
+                }
+            );
+        }
+
+
+        /*
+         * 3. D-4 · guardado previo y espera de la respuesta.
+         */
+        if (plan.modificado === true) {
+
+            const contenidoAntes =
+                capturarContenidoPlanificacion(
+                    plan
+                );
+
+
+            let guardado = null;
+
+
+            try {
+
+                guardado =
+                    await guardarPlanificacionVehiculo(
+                        id,
+                        {
+                            automatico: false,
+                            porConfirmacion: true
+                        }
+                    );
+
+            } catch (error) {
+
+                return resultadoRuta(
+                    "NO_PROCESADA",
+                    plan,
+                    {
+                        codigo: "GUARDADO_ERROR",
+                        mensaje:
+                            "No se ha podido guardar la planificación: " +
+                            (error && error.message
+                                ? error.message
+                                : "error desconocido") +
+                            ". No se ha confirmado la ruta."
+                    }
+                );
+            }
+
+
+            if (!guardado || guardado.ok !== true) {
+
+                return resultadoRuta(
+                    "NO_PROCESADA",
+                    plan,
+                    {
+                        codigo: "GUARDADO_FALLIDO",
+                        mensaje:
+                            "No se ha podido guardar la planificación" +
+                            (guardado && guardado.error
+                                ? ": " + guardado.error
+                                : "") +
+                            ". No se ha confirmado la ruta."
+                    }
+                );
+            }
+
+
+            /*
+             * 5. El contenido no puede haber cambiado mientras se
+             * guardaba: si cambió, esta confirmación ya no vale.
+             */
+            const comparacion =
+                compararContenidoPlanificacion(
+                    contenidoAntes,
+                    plan
+                );
+
+
+            if (
+                comparacion.paradasCambiadas ||
+                comparacion.rutaCambiada ||
+                comparacion.horaCambiada
+            ) {
+
+                return resultadoRuta(
+                    "NO_PROCESADA",
+                    plan,
+                    {
+                        codigo: "CONTENIDO_CAMBIADO",
+                        mensaje:
+                            "La planificación cambió durante el " +
+                            "guardado. No se ha confirmado: vuelve a " +
+                            "intentar la confirmación."
+                    }
+                );
+            }
+        }
+
+
+        /*
+         * 5b. Revalidación tras el guardado y comprobación de que
+         * la ruta sigue sin confirmar.
+         */
+        validacion =
+            validarPlanParaConfirmar(
+                plan,
+                { avisos: obtenerTodosAvisos() }
+            );
+
+
+        if (!validacion.ok) {
+
+            return resultadoRuta(
+                "BLOQUEADA",
+                plan,
+                {
+                    codigo: validacion.codigo,
+                    mensaje: validacion.errores.length > 0
+                        ? validacion.errores[0].motivo
+                        : "La ruta ya no supera la validación.",
+                    validacion: validacion
+                }
+            );
+        }
+
+
+        if (estadoConfirmacionParaBloqueo(plan) !== "SIN_CONFIRMAR") {
+
+            return resultadoRuta(
+                "BLOQUEADA",
+                plan,
+                {
+                    codigo: "CONFIRMACION_EN_CURSO",
+                    mensaje:
+                        "La ruta cambió de estado de confirmación " +
+                        "durante el proceso. No se ha confirmado."
+                }
+            );
+        }
+
+
+        /*
+         * 6-7. Hash de B3 y petición con el contrato exacto.
+         */
+        let payload = null;
+
+
+        try {
+
+            payload =
+                construirPayloadPlanificacion(
+                    plan
+                );
+
+        } catch (error) {
+
+            return resultadoRuta(
+                "NO_PROCESADA",
+                plan,
+                {
+                    codigo: "PAYLOAD",
+                    mensaje:
+                        (error && error.message
+                            ? error.message
+                            : "No se pudo preparar la petición") +
+                        ". No se ha confirmado la ruta."
+                }
+            );
+        }
+
+
+        const paradasHash =
+            calcularHashParadasPlanificacion(
+                payload.paradas
+            );
+
+
+        const respuesta =
+            await API.confirmarPlanificacion({
+                token: token,
+                fecha: payload.fecha,
+                vehiculo_id: payload.vehiculo_id,
+                ruta_id: payload.ruta_id,
+                horaSalida: payload.horaSalida,
+                paradas: payload.paradas,
+                paradas_hash: paradasHash,
+                usuario: obtenerUsuarioConfirmacionRutas()
+            });
+
+
+        /*
+         * 8. Solo el éxito del backend actualiza el modelo.
+         */
+        if (respuesta && respuesta.ok === true) {
+
+            const modelo =
+                aplicarConfirmacionBackendPlan(
+                    plan,
+                    respuesta
+                );
+
+
+            return resultadoRuta(
+                "CONFIRMADA",
+                plan,
+                {
+                    codigo: "CONFIRMADA",
+                    mensaje: "Ruta confirmada.",
+                    confirmadaEn:
+                        modelo && modelo.confirmadaEn
+                            ? modelo.confirmadaEn
+                            : "",
+                    nota:
+                        respuesta.repetida === true
+                            ? "ya estaba confirmada con el mismo contenido"
+                            : ""
+                }
+            );
+        }
+
+
+        /*
+         * 9. Resultado incierto: se consulta el estado real.
+         */
+        if (esResultadoInciertoConfirmacion(respuesta)) {
+
+            const verificacion =
+                await verificarConfirmacionEnServidor(
+                    plan,
+                    paradasHash
+                );
+
+
+            if (verificacion.estado === "CONFIRMADA") {
+
+                return resultadoRuta(
+                    "CONFIRMADA",
+                    plan,
+                    {
+                        codigo: "CONFIRMADA_VERIFICADA",
+                        mensaje:
+                            "La confirmación se ha verificado en el servidor.",
+                        confirmadaEn:
+                            plan.confirmacion && plan.confirmacion.confirmadaEn
+                                ? plan.confirmacion.confirmadaEn
+                                : "",
+                        nota: "verificada tras un resultado incierto"
+                    }
+                );
+            }
+
+
+            if (verificacion.estado === "CONFLICTO") {
+
+                return resultadoRuta(
+                    "BLOQUEADA",
+                    plan,
+                    {
+                        codigo: "CONFLICTO",
+                        mensaje: verificacion.motivo
+                    }
+                );
+            }
+
+
+            if (verificacion.estado === "NO_CONFIRMADA") {
+
+                return resultadoRuta(
+                    "INCIERTA",
+                    plan,
+                    {
+                        codigo: "RESULTADO_DESCONOCIDO",
+                        mensaje:
+                            "El servidor no registra la confirmación. " +
+                            "No se ha confirmado la ruta: puedes " +
+                            "reintentarlo."
+                    }
+                );
+            }
+
+
+            return resultadoRuta(
+                "INCIERTA",
+                plan,
+                {
+                    codigo: "SIN_VERIFICAR",
+                    mensaje:
+                        "No se ha podido verificar el resultado en el " +
+                        "servidor. La ruta NO se marca como confirmada: " +
+                        "actualiza las confirmaciones antes de reintentar."
+                }
+            );
+        }
+
+
+        /*
+         * 10. Rechazo o conflicto del backend: se conservan los
+         * datos y se muestra el motivo.
+         */
+        const codigoRespuesta =
+            respuesta && typeof respuesta.codigo === "string"
+                ? respuesta.codigo
+                : "RECHAZADA";
+
+
+        const mensajeRespuesta =
+            respuesta && respuesta.error
+                ? respuesta.error
+                : "El servidor ha rechazado la confirmación.";
+
+
+        if (codigoRespuesta === "CONFLICTO") {
+
+            return resultadoRuta(
+                "BLOQUEADA",
+                plan,
+                {
+                    codigo: "CONFLICTO",
+                    mensaje: mensajeRespuesta
+                }
+            );
+        }
+
+
+        if (codigoRespuesta === "SIN_TOKEN_CLIENTE") {
+
+            return resultadoRuta(
+                "NO_PROCESADA",
+                plan,
+                {
+                    codigo: "SIN_TOKEN",
+                    mensaje: TEXTO_TOKEN_CONFIRMACION_FALTANTE
+                }
+            );
+        }
+
+
+        return resultadoRuta(
+            "RECHAZADA",
+            plan,
+            {
+                codigo: codigoRespuesta,
+                mensaje: mensajeRespuesta
+            }
+        );
+
+    } finally {
+
+        delete vehiculosConfirmacionEnCurso[id];
+    }
+}
+
+
+/*
+ * Procesa varias rutas, una detrás de otra y de forma
+ * independiente. Una ruta bloqueada no detiene las siguientes.
+ */
+async function ejecutarConfirmacionRutas(vehiculoIds, fecha) {
+
+    const resultado = {
+        fecha:
+            normalizarFechaConfirmacionPlan(fecha) ||
+            normalizarFechaConfirmacionPlan(fechaServidor),
+        confirmadas: [],
+        bloqueadas: [],
+        noProcesadas: []
+    };
+
+
+    if (confirmacionRutasEnCurso) {
+
+        return resultado;
+    }
+
+
+    confirmacionRutasEnCurso = true;
+
+    actualizarBotonConfirmarRutas();
+
+
+    const lista =
+        Array.isArray(vehiculoIds)
+            ? vehiculoIds.slice()
+            : [];
+
+
+    try {
+
+        for (let i = 0; i < lista.length; i++) {
+
+            const item =
+                await confirmarRutaPlanificacion(
+                    lista[i]
+                );
+
+
+            if (item.estado === "CONFIRMADA" || item.estado === "YA_CONFIRMADA") {
+
+                resultado.confirmadas.push(item);
+
+            } else if (
+                item.estado === "BLOQUEADA" ||
+                item.estado === "CONFLICTO"
+            ) {
+
+                resultado.bloqueadas.push(item);
+
+            } else {
+
+                resultado.noProcesadas.push(item);
+            }
+
+
+            /*
+             * Sin token no tiene sentido seguir: el resto queda
+             * como no procesado y explícitamente sin intentar.
+             */
+            if (item.codigo === "SIN_TOKEN") {
+
+                for (let j = i + 1; j < lista.length; j++) {
+
+                    resultado.noProcesadas.push(
+                        resultadoRuta(
+                            "NO_PROCESADA",
+                            planificacionDia[String(lista[j])] || null,
+                            {
+                                vehiculoId: String(lista[j]),
+                                codigo: "NO_INTENTADO",
+                                mensaje:
+                                    "No se ha intentado: falta el token " +
+                                    "de confirmación."
+                            }
+                        )
+                    );
+                }
+
+
+                break;
+            }
+        }
+
+    } finally {
+
+        confirmacionRutasEnCurso = false;
+
+        actualizarBotonConfirmarRutas();
+    }
+
+
+    /*
+     * Solo se declaran confirmadas las que el backend (o su
+     * verificación posterior) ha aceptado.
+     */
+    return resultado;
+}
+
+
+/*
+ * Entrada del botón «Confirmar rutas».
+ *
+ * 1. analiza todas las rutas de la fecha;
+ * 2. muestra el resumen con bloqueos y avisos afectados;
+ * 3. pide confirmación explícita de las rutas elegibles;
+ * 4. confirma cada una de forma independiente;
+ * 5. muestra el resultado (confirmadas / bloqueadas / no
+ *    procesadas).
+ */
+async function abrirConfirmacionRutas() {
+
+    if (confirmacionRutasEnCurso) {
+
+        return {
+            ok: false,
+            motivo: "EN_CURSO",
+            mensaje:
+                "Ya hay una confirmación de rutas en curso."
+        };
+    }
+
+
+    let analisis =
+        analizarConfirmacionDia();
+
+
+    if (analisis.rutas.length === 0) {
+
+        await mostrarDialogoAvisoConfirmacionRutas(
+            "Confirmar rutas",
+            "No hay ninguna ruta cargada para la fecha " +
+                (analisis.fecha || "seleccionada") +
+                ". Carga la planificación del día antes de confirmar."
+        );
+
+
+        return {
+            ok: false,
+            motivo: "SIN_RUTAS"
+        };
+    }
+
+
+    let accion =
+        await mostrarDialogoResumenConfirmacionRutas(
+            analisis
+        );
+
+
+    while (accion === "reintentar") {
+
+        analisis =
+            analizarConfirmacionDia();
+
+        accion =
+            await mostrarDialogoResumenConfirmacionRutas(
+                analisis
+            );
+    }
+
+
+    if (accion !== "confirmar") {
+
+        actualizarBotonConfirmarRutas();
+
+
+        return {
+            ok: false,
+            motivo: "CANCELADO"
+        };
+    }
+
+
+    const elegibles =
+        analisis.rutas.filter(
+            function(ruta) {
+                return ruta.elegible;
+            }
+        );
+
+
+    if (elegibles.length === 0) {
+
+        await mostrarDialogoAvisoConfirmacionRutas(
+            "No se puede confirmar",
+            "Ninguna ruta de esta fecha se puede confirmar. " +
+                "Corrige los bloqueos indicados y vuelve a intentarlo."
+        );
+
+
+        return {
+            ok: false,
+            motivo: "SIN_ELEGIBLES"
+        };
+    }
+
+
+    const confirmado =
+        await mostrarDialogoConfirmacionFinalRutas(
+            elegibles,
+            analisis.fecha
+        );
+
+
+    if (!confirmado) {
+
+        return {
+            ok: false,
+            motivo: "CANCELADO"
+        };
+    }
+
+
+    const resultado =
+        await ejecutarConfirmacionRutas(
+            elegibles.map(
+                function(ruta) {
+                    return ruta.vehiculoId;
+                }
+            ),
+            analisis.fecha
+        );
+
+
+    ultimoResultadoConfirmacionRutas =
+        resultado;
+
+
+    await mostrarDialogoResultadoConfirmacionRutas(
+        resultado,
+        analisis.fecha
+    );
+
+
+    return {
+        ok: true,
+        resultado: resultado
+    };
+}
+
+
+if (typeof window !== "undefined") {
+
+    window.abrirConfirmacionRutas =
+        abrirConfirmacionRutas;
+
+    window.actualizarBotonConfirmarRutas =
+        actualizarBotonConfirmarRutas;
+
+    window.analizarConfirmacionDia =
+        analizarConfirmacionDia;
+
+    window.resumirConfirmacionDia =
+        resumirConfirmacionDia;
+
+    window.confirmarRutaPlanificacion =
+        confirmarRutaPlanificacion;
+
+    window.ejecutarConfirmacionRutas =
+        ejecutarConfirmacionRutas;
+
+    window.establecerTokenConfirmacionSesion =
+        establecerTokenConfirmacionSesion;
+}
+
+
+/* ============================================================
+   BLOQUE B6 · DESCONFIRMACIÓN EXPLÍCITA DE RUTAS
+   ------------------------------------------------------------
+   Única vía para volver a editar una ruta confirmada (spec 9.1).
+
+   Reglas:
+   - solo con acción explícita del usuario (nunca automática);
+   - solo la combinación fecha + vehículo indicada;
+   - motivo obligatorio;
+   - token compartido de la sesión (D-9);
+   - el modelo local cambia SOLO cuando el backend confirma el
+     resultado (o lo verifica tras un resultado incierto);
+   - no se borra el histórico: la fila conserva fecha, autor,
+     ruta, hora y hash de la confirmación y añade fecha, usuario
+     y motivo de la desconfirmación;
+   - mientras no se verifica, la ruta sigue confirmada y, por
+     tanto, B4 mantiene el contenido bloqueado.
+============================================================ */
+
+let desconfirmacionRutasEnCurso = false;
+
+const vehiculosDesconfirmacionEnCurso = {};
+
+let ultimoResultadoDesconfirmacionRuta = null;
+
+const TEXTO_MOTIVO_DESCONFIRMACION_FALTANTE =
+    "El motivo de la desconfirmación es obligatorio: escribe por " +
+    "qué se desconfirma la ruta.";
+
+
+function resultadoDesconfirmacion(estado, plan, extra) {
+
+    return Object.assign(
+        {
+            estado: estado,
+            vehiculoId:
+                plan && plan.vehiculoId !== undefined
+                    ? String(plan.vehiculoId)
+                    : "",
+            fecha:
+                plan
+                    ? normalizarFechaConfirmacionPlan(plan.fecha)
+                    : "",
+            codigo: "",
+            mensaje: "",
+            motivo: "",
+            desconfirmadaEn: ""
+        },
+        extra || {}
+    );
+}
+
+
+/*
+ * ¿Se puede desconfirmar esta ruta? Solo si tiene una
+ * confirmación activa (válida o inválida). Devuelve "" cuando se
+ * puede y el motivo cuando no.
+ */
+function motivoNoDesconfirmablePlan(plan) {
+
+    if (!plan) {
+
+        return "No existe la planificación de este vehículo.";
+    }
+
+
+    const estado =
+        estadoConfirmacionParaBloqueo(plan);
+
+
+    if (estado === "CONFIRMADA" || estado === "INVALIDA") {
+
+        return "";
+    }
+
+
+    return (
+        "La ruta no está confirmada: no hay nada que desconfirmar."
+    );
+}
+
+
+function planDesconfirmable(plan) {
+
+    return motivoNoDesconfirmablePlan(plan) === "";
+}
+
+
+function textoMotivoDesconfirmacion(valor) {
+
+    if (typeof valor !== "string") {
+
+        return "";
+    }
+
+
+    return valor.trim();
+}
+
+
+/*
+ * Aplica al modelo la desconfirmación aceptada por el backend.
+ *
+ * Conserva el histórico de la confirmación (fecha, autor, ruta,
+ * hora, hash y total de paradas) y añade fecha, usuario y motivo
+ * de la desconfirmación: el registro no se borra, cambia de
+ * estado a "NO".
+ */
+function aplicarDesconfirmacionBackendPlan(plan, respuesta) {
+
+    if (!plan || !respuesta || typeof respuesta !== "object") {
+
+        return plan ? plan.confirmacion || null : null;
+    }
+
+
+    const confirmacionPrevia =
+        plan.confirmacion &&
+        typeof plan.confirmacion === "object"
+            ? plan.confirmacion
+            : null;
+
+
+    const fila = {
+        fecha: respuesta.fecha,
+        vehiculo_id: respuesta.vehiculo_id,
+        estado: "NO",
+        confirmada_en:
+            respuesta.confirmada_en !== undefined &&
+            respuesta.confirmada_en !== ""
+                ? respuesta.confirmada_en
+                : confirmacionPrevia
+                    ? confirmacionPrevia.confirmadaEn
+                    : "",
+        confirmada_por:
+            respuesta.confirmada_por !== undefined
+                ? respuesta.confirmada_por
+                : confirmacionPrevia
+                    ? confirmacionPrevia.confirmadaPor
+                    : "",
+        ruta_id: respuesta.ruta_id,
+        hora_salida: respuesta.hora_salida,
+        paradas_hash: respuesta.paradas_hash,
+        paradas_total: respuesta.paradas_total,
+        desconfirmada_en: respuesta.desconfirmada_en,
+        desconfirmada_por: respuesta.desconfirmada_por,
+        motivo: respuesta.motivo
+    };
+
+
+    const normalizada =
+        normalizarConfirmacionRecibida(
+            fila
+        );
+
+
+    if (!normalizada) {
+
+        return confirmacionPrevia;
+    }
+
+
+    plan.confirmacion =
+        construirConfirmacionPlan(
+            plan,
+            normalizada,
+            calcularHashPlan(plan)
+        );
+
+
+    plan.confirmacion.ciclo =
+        Number.isFinite(Number(respuesta.ciclo))
+            ? Number(respuesta.ciclo)
+            : plan.confirmacion.ciclo;
+
+
+    plan.confirmacion.eventoId =
+        typeof respuesta.evento_id === "string" &&
+        respuesta.evento_id !== ""
+            ? respuesta.evento_id
+            : plan.confirmacion.eventoId;
+
+
+    plan.confirmacion.confirmacionIdRef =
+        typeof respuesta.confirmacion_id_ref === "string"
+            ? respuesta.confirmacion_id_ref
+            : plan.confirmacion.confirmacionIdRef;
+
+
+    plan.confirmacion.origenEstado = "HISTORIAL";
+
+
+    return plan.confirmacion;
+}
+
+
+/*
+ * Tras un resultado incierto (timeout, red, respuesta inválida) no
+ * se supone nada: se consulta el estado real y solo se actualiza
+ * el modelo si el servidor confirma que la fila pasó a "NO".
+ */
+async function verificarDesconfirmacionEnServidor(plan) {
+
+    let consulta = null;
+
+
+    try {
+
+        /*
+         * B6.1 · se consulta la fecha CONCRETA del plan (no solo la
+         * del servidor), también tras un resultado incierto.
+         */
+        consulta =
+            await API.obtenerConfirmaciones(
+                plan.fecha
+            );
+
+    } catch (error) {
+
+        return {
+            estado: "SIN_VERIFICAR",
+            error:
+                error && error.message
+                    ? error.message
+                    : "Error consultando las confirmaciones"
+        };
+    }
+
+
+    if (!consulta || consulta.ok !== true) {
+
+        return {
+            estado: "SIN_VERIFICAR",
+            error:
+                consulta && consulta.error
+                    ? consulta.error
+                    : "El servidor no ha devuelto las confirmaciones"
+        };
+    }
+
+
+    /*
+     * B6.1 · la selección usa la política única (historial primero),
+     * la misma que el backend.
+     */
+    const encontrada =
+        seleccionarConfirmacionVigente(
+            consulta.confirmaciones,
+            plan.fecha,
+            plan.vehiculoId
+        );
+
+
+    if (!encontrada) {
+
+        return { estado: "SIN_VERIFICAR" };
+    }
+
+
+    if (encontrada.estado === "SI") {
+
+        return { estado: "SIGUE_CONFIRMADA" };
+    }
+
+
+    plan.confirmacion =
+        construirConfirmacionPlan(
+            plan,
+            encontrada,
+            calcularHashPlan(plan)
+        );
+
+
+    return {
+        estado: "DESCONFIRMADA",
+        confirmacion: plan.confirmacion
+    };
+}
+
+
+/*
+ * Desconfirma UNA ruta (fecha + vehículo) de forma explícita.
+ *
+ * Devuelve siempre un resultado estructurado. Nunca borra el
+ * histórico, nunca cambia paradas y nunca modifica el modelo si
+ * el backend no confirma el resultado.
+ */
+async function desconfirmarRutaPlanificacion(vehiculoId, motivo) {
+
+    const id =
+        String(vehiculoId);
+
+    const plan =
+        planificacionDia[id];
+
+
+    if (!plan) {
+
+        return resultadoDesconfirmacion(
+            "NO_PROCESADA",
+            null,
+            {
+                vehiculoId: id,
+                codigo: "SIN_PLAN",
+                mensaje: "No existe la planificación de este vehículo."
+            }
+        );
+    }
+
+
+    if (
+        vehiculosDesconfirmacionEnCurso[id] === true ||
+        vehiculosConfirmacionEnCurso[id] === true
+    ) {
+
+        return resultadoDesconfirmacion(
+            "NO_PROCESADA",
+            plan,
+            {
+                codigo: "EN_CURSO",
+                mensaje:
+                    "Ya hay una operación de confirmación en curso " +
+                    "para esta ruta."
+            }
+        );
+    }
+
+
+    /*
+     * 2. Solo se desconfirma lo que está confirmado.
+     */
+    const motivoNoDesconfirmable =
+        motivoNoDesconfirmablePlan(plan);
+
+
+    if (motivoNoDesconfirmable !== "") {
+
+        return resultadoDesconfirmacion(
+            "NO_CONFIRMADA",
+            plan,
+            {
+                codigo: "NO_CONFIRMADA",
+                mensaje: motivoNoDesconfirmable
+            }
+        );
+    }
+
+
+    /*
+     * 5. El motivo es obligatorio y no puede quedar vacío.
+     */
+    const motivoLimpio =
+        textoMotivoDesconfirmacion(
+            motivo
+        );
+
+
+    if (motivoLimpio === "") {
+
+        return resultadoDesconfirmacion(
+            "NO_PROCESADA",
+            plan,
+            {
+                codigo: "MOTIVO_REQUERIDO",
+                mensaje: TEXTO_MOTIVO_DESCONFIRMACION_FALTANTE
+            }
+        );
+    }
+
+
+    /*
+     * 6. Token compartido (mismo mecanismo que B2/B5).
+     */
+    const token =
+        obtenerTokenConfirmacionRutas();
+
+
+    if (token === "") {
+
+        return resultadoDesconfirmacion(
+            "NO_PROCESADA",
+            plan,
+            {
+                codigo: "SIN_TOKEN",
+                motivo: motivoLimpio,
+                mensaje:
+                    "Falta el token compartido: no se ha enviado " +
+                    "ninguna petición. Introduce el token de esta " +
+                    "sesión para poder desconfirmar."
+            }
+        );
+    }
+
+
+    vehiculosDesconfirmacionEnCurso[id] = true;
+
+
+    try {
+
+        const fecha =
+            normalizarFechaConfirmacionPlan(
+                plan.fecha
+            );
+
+
+        /*
+         * 7. Petición con el contrato del backend:
+         *    accion, token, fecha, vehiculo_id, desconfirmar,
+         *    motivo y usuario. Nada más (el backend rechaza
+         *    campos extra).
+         */
+        const respuesta =
+            await API.desconfirmarPlanificacion({
+                token: token,
+                fecha: fecha,
+                vehiculo_id: id,
+                desconfirmar: true,
+                motivo: motivoLimpio,
+                usuario: obtenerUsuarioConfirmacionRutas()
+            });
+
+
+        /*
+         * 8. Solo el éxito del backend cambia el estado local, y
+         * despúes de haber recibido su respuesta.
+         */
+        if (
+            respuesta &&
+            respuesta.ok === true &&
+            respuesta.desconfirmada === true
+        ) {
+
+            const modelo =
+                aplicarDesconfirmacionBackendPlan(
+                    plan,
+                    respuesta
+                );
+
+
+            return resultadoDesconfirmacion(
+                "DESCONFIRMADA",
+                plan,
+                {
+                    codigo: "DESCONFIRMADA",
+                    motivo: motivoLimpio,
+                    mensaje: "Ruta desconfirmada.",
+                    desconfirmadaEn:
+                        modelo && modelo.desconfirmadaEn
+                            ? modelo.desconfirmadaEn
+                            : ""
+                }
+            );
+        }
+
+
+        /*
+         * Resultado incierto: se consulta el estado antes de
+         * tocar el modelo.
+         */
+        if (esResultadoInciertoConfirmacion(respuesta)) {
+
+            const verificacion =
+                await verificarDesconfirmacionEnServidor(
+                    plan
+                );
+
+
+            if (verificacion.estado === "DESCONFIRMADA") {
+
+                return resultadoDesconfirmacion(
+                    "DESCONFIRMADA",
+                    plan,
+                    {
+                        codigo: "DESCONFIRMADA_VERIFICADA",
+                        motivo: motivoLimpio,
+                        mensaje:
+                            "La desconfirmación se ha verificado en " +
+                            "el servidor.",
+                        desconfirmadaEn:
+                            plan.confirmacion &&
+                            plan.confirmacion.desconfirmadaEn
+                                ? plan.confirmacion.desconfirmadaEn
+                                : ""
+                    }
+                );
+            }
+
+
+            if (verificacion.estado === "SIGUE_CONFIRMADA") {
+
+                return resultadoDesconfirmacion(
+                    "SIGUE_CONFIRMADA",
+                    plan,
+                    {
+                        codigo: "DESCONFIRMACION_NO_APLICADA",
+                        motivo: motivoLimpio,
+                        mensaje:
+                            "El servidor sigue registrando la ruta " +
+                            "como confirmada: no se ha desconfirmado. " +
+                            "Puedes volver a intentarlo."
+                    }
+                );
+            }
+
+
+            /*
+             * 9. Sin verificar: estado seguro. La ruta sigue
+             * tomada como confirmada (bloqueada para edición) y
+             * NO se da la operación por hecha.
+             */
+            return resultadoDesconfirmacion(
+                "SIN_VERIFICAR",
+                plan,
+                {
+                    codigo: "SIN_VERIFICAR",
+                    motivo: motivoLimpio,
+                    mensaje:
+                        "No se ha podido verificar si el servidor ha " +
+                        "desconfirmado la ruta. La ruta sigue contando " +
+                        "como confirmada: actualiza las confirmaciones " +
+                        "antes de editar o reintentar."
+                }
+            );
+        }
+
+
+        const codigoRespuesta =
+            respuesta && typeof respuesta.codigo === "string"
+                ? respuesta.codigo
+                : "RECHAZADA";
+
+
+        const mensajeRespuesta =
+            respuesta && respuesta.error
+                ? respuesta.error
+                : "El servidor ha rechazado la desconfirmación.";
+
+
+        if (codigoRespuesta === "SIN_CONFIRMACION") {
+
+            return resultadoDesconfirmacion(
+                "NO_CONFIRMADA",
+                plan,
+                {
+                    codigo: "SIN_CONFIRMACION",
+                    motivo: motivoLimpio,
+                    mensaje: mensajeRespuesta
+                }
+            );
+        }
+
+
+        if (codigoRespuesta === "SIN_TOKEN_CLIENTE") {
+
+            return resultadoDesconfirmacion(
+                "NO_PROCESADA",
+                plan,
+                {
+                    codigo: "SIN_TOKEN",
+                    motivo: motivoLimpio,
+                    mensaje: mensajeRespuesta
+                }
+            );
+        }
+
+
+        return resultadoDesconfirmacion(
+            "RECHAZADA",
+            plan,
+            {
+                codigo: codigoRespuesta,
+                motivo: motivoLimpio,
+                mensaje: mensajeRespuesta
+            }
+        );
+
+    } finally {
+
+        delete vehiculosDesconfirmacionEnCurso[id];
+    }
+}
+
+
+/*
+ * B6.1 · texto del último acontecimiento del historial que el
+ * modelo conoce (el backend devuelve el estado vigente).
+ */
+function textoUltimoEventoConfirmacion(plan) {
+
+    const confirmacion =
+        plan && plan.confirmacion && typeof plan.confirmacion === "object"
+            ? plan.confirmacion
+            : null;
+
+
+    if (!confirmacion) {
+        return "";
+    }
+
+
+    const estado =
+        estadoConfirmacionParaBloqueo(plan);
+
+
+    if (
+        estado === "CONFIRMADA" ||
+        estado === "INVALIDA"
+    ) {
+
+        return confirmacion.confirmadaEn
+            ? "CONFIRMA · " + confirmacion.confirmadaEn
+            : "CONFIRMA";
+    }
+
+
+    if (confirmacion.desconfirmadaEn) {
+
+        return "DESCONFIRMA · " + confirmacion.desconfirmadaEn;
+    }
+
+
+    return "Sin acontecimientos";
+}
+
+
+/*
+ * Bloque de la ruta confirmada: estado, fecha y hora de
+ * confirmación y la acción explícita de desconfirmar. La acción
+ * solo existe para rutas con confirmación activa (spec 10.4) y su
+ * etiqueta la distingue de editar o borrar.
+ */
+function crearBloqueConfirmacionPlan(plan) {
+
+    if (
+        !plan ||
+        !plan.confirmacion ||
+        typeof plan.confirmacion !== "object"
+    ) {
+
+        return "";
+    }
+
+
+    const confirmacion =
+        plan.confirmacion;
+
+    const estado =
+        estadoConfirmacionParaBloqueo(plan);
+
+    const desconfirmable =
+        motivoNoDesconfirmablePlan(plan) === "";
+
+    const vehiculoId =
+        escaparHTML(
+            String(
+                plan.vehiculoId
+            )
+        );
+
+
+    const datos = [];
+
+
+    if (confirmacion.ciclo > 0) {
+
+        datos.push(
+            "<div><span>Ciclo</span><strong>" +
+            escaparHTML(String(confirmacion.ciclo)) +
+            "</strong></div>"
+        );
+    }
+
+
+    const ultimoAcontecimiento =
+        textoUltimoEventoConfirmacion(plan);
+
+
+    if (ultimoAcontecimiento !== "") {
+
+        datos.push(
+            "<div><span>Último acontecimiento</span><strong>" +
+            escaparHTML(ultimoAcontecimiento) +
+            "</strong></div>"
+        );
+    }
+
+
+    if (confirmacion.confirmadaEn) {
+
+        datos.push(
+            "<div><span>Confirmada el</span><strong>" +
+            escaparHTML(String(confirmacion.confirmadaEn)) +
+            "</strong></div>"
+        );
+    }
+
+
+    if (confirmacion.confirmadaPor) {
+
+        datos.push(
+            "<div><span>Por</span><strong>" +
+            escaparHTML(String(confirmacion.confirmadaPor)) +
+            "</strong></div>"
+        );
+    }
+
+
+    if (confirmacion.desconfirmadaEn) {
+
+        datos.push(
+            "<div><span>Última desconfirmación</span><strong>" +
+            escaparHTML(String(confirmacion.desconfirmadaEn)) +
+            "</strong></div>"
+        );
+    }
+
+
+    if (confirmacion.motivo) {
+
+        datos.push(
+            "<div><span>Motivo</span><strong>" +
+            escaparHTML(String(confirmacion.motivo)) +
+            "</strong></div>"
+        );
+    }
+
+
+        const nota = desconfirmable ? "El contenido no se puede modificar mientras la ruta " + "sigue confirmada. Para editarla, desconfírmala." : "La ruta no está confirmada: su contenido se puede " + "editar y confirmar de nuevo.";
+
+
+    /*
+     * B7.4 · acceso al historial del vehículo. Se envía la fecha y
+     * el identificador reales del plan mostrado; el botón nunca
+     * inventa datos: si faltan, la vista Historial avisa.
+     */
+    const vehiculoHistorial =
+        plan.vehiculoId === undefined || plan.vehiculoId === null
+            ? ""
+            : String(plan.vehiculoId).trim();
+
+    const fechaHistorial =
+        normalizarFechaConfirmacionPlan(plan.fecha) ||
+        normalizarFechaConfirmacionPlan(confirmacion.fecha);
+
+
+    const enlaceHistorial = `
+                            <button
+                                type="button"
+                                class="boton-secundario boton-historial-vehiculo"
+                                data-accion="ver-historial"
+                                data-fecha="${escaparHTML(fechaHistorial)}"
+                                data-vehiculo-id="${escaparHTML(vehiculoHistorial)}"
+                                onclick="verHistorialVehiculoPlan(this)"
+                                title="Consultar el historial de confirmaciones y desconfirmaciones de este vehículo"
+                            >
+                                Ver historial
+                            </button>
+    `;
+
+
+    const boton = desconfirmable
+        ? `
+                            <button
+                                type="button"
+                                class="boton-secundario"
+                                data-accion="desconfirmar"
+                                data-vehiculo-id="${vehiculoId}"
+                                onclick="solicitarDesconfirmacionRuta('${vehiculoId}')"
+                                title="Desconfirmar esta ruta para poder editarla"
+                            >
+                                Desconfirmar ruta
+                            </button>
+        `
+        : "";
+
+
+    return `
+
+                    <div
+                        class="plan-bloque bloque-confirmacion-plan"
+                        data-estado-confirmacion="${escaparHTML(estado)}"
+                    >
+
+                        <div class="titulo-bloque-plan">
+                            <span>
+                                CONFIRMACIÓN DE LA RUTA
+                            </span>
+                        </div>
+
+                        <div class="datos-vehiculo-plan">
+
+                            <div>
+                                <span>Estado</span>
+                                <strong>
+                                    ${escaparHTML(
+                                        textoEstadoConfirmacionRuta(
+                                            plan
+                                        )
+                                    )}
+                                </strong>
+                            </div>
+
+                            ${datos.join("")}
+
+                        </div>
+
+                        <p
+                            class="ayuda-plan-confirmacion"
+                            style="margin:8px 0 10px 0;line-height:1.45;opacity:0.85;"
+                        >
+                            ${escaparHTML(nota)}
+                        </p>
+
+                        <div class="acciones-bloque-confirmacion">
+
+                            ${boton}
+
+                            ${enlaceHistorial}
+
+                        </div>
+
+                    </div>
+
+    `;
+}
+
+
+/*
+ * B7.4 · abre la sección Historial con la fecha y el vehículo del
+ * plan mostrado. Solo lectura: delega en la vista Historial y, si
+ * no está disponible, avisa sin navegar.
+ */
+function verHistorialVehiculoPlan(boton) {
+
+    const elemento =
+        boton && typeof boton.getAttribute === "function"
+            ? boton
+            : null;
+
+
+    const fecha =
+        elemento
+            ? String(
+                elemento.getAttribute("data-fecha") || ""
+            ).trim()
+            : "";
+
+    const vehiculoId =
+        elemento
+            ? String(
+                elemento.getAttribute("data-vehiculo-id") || ""
+            ).trim()
+            : "";
+
+
+    const historial =
+        typeof HistorialRutas !== "undefined" && HistorialRutas
+            ? HistorialRutas
+            : (
+                typeof window !== "undefined" &&
+                window.HistorialRutas
+                    ? window.HistorialRutas
+                    : null
+            );
+
+
+    if (
+        !historial ||
+        typeof historial.abrirDesdeVehiculo !== "function"
+    ) {
+
+        if (typeof mostrarNotificacionAviso === "function") {
+
+            mostrarNotificacionAviso(
+                "error",
+                "El historial no está disponible en este momento."
+            );
+        }
+
+
+        return false;
+    }
+
+
+    return historial.abrirDesdeVehiculo(fecha, vehiculoId);
+}
+
+
+/*
+ * Diálogo 1 · información de la ruta que se va a desconfirmar.
+ * Resuelve "continuar" o "cerrar".
+ */
+function mostrarDialogoDesconfirmacionRuta(plan) {
+
+    return new Promise(
+        function(resolve) {
+
+            let terminado = false;
+
+
+            function terminar(valor) {
+
+                if (terminado) {
+                    return;
+                }
+
+
+                terminado = true;
+
+                marco.cerrar();
+
+                resolve(valor);
+            }
+
+
+            const marco =
+                crearMarcoDialogoConfirmacion(
+                    "Desconfirmar ruta",
+                    "Vehículo " +
+                        (plan.vehiculoId !== undefined
+                            ? String(plan.vehiculoId)
+                            : "") +
+                        " · fecha " +
+                        (normalizarFechaConfirmacionPlan(plan.fecha) ||
+                            "sin fecha") +
+                        (
+                            obtenerNombreVehiculo
+                                ? " · " + obtenerNombreVehiculo(plan.vehiculoId)
+                                : ""
+                        ),
+                    function() {
+
+                        if (desconfirmacionRutasEnCurso) {
+                            return;
+                        }
+
+
+                        terminar("cerrar");
+                    }
+                );
+
+
+            if (!marco) {
+
+                resolve("cerrar");
+
+                return;
+            }
+
+
+            const confirmacion =
+                plan.confirmacion || {};
+
+
+            const filas = [
+
+                "Estado actual: " +
+                    textoEstadoConfirmacionRuta(plan),
+
+                "Fecha: " +
+                    (confirmacion.fecha ||
+                        normalizarFechaConfirmacionPlan(plan.fecha) ||
+                        "sin fecha"),
+
+                "Vehículo: " +
+                    String(plan.vehiculoId)
+            ];
+
+
+            if (confirmacion.confirmadaEn) {
+
+                filas.push(
+                    "Confirmada el " +
+                    confirmacion.confirmadaEn +
+                    (
+                        confirmacion.confirmadaPor
+                            ? " por " + confirmacion.confirmadaPor
+                            : ""
+                    )
+                );
+            }
+
+
+            if (confirmacion.rutaId || plan.rutaActiva) {
+
+                filas.push(
+                    "Ruta: " +
+                    String(
+                        confirmacion.rutaId ||
+                        plan.rutaActiva
+                    )
+                );
+            }
+
+
+            if (confirmacion.horaSalida) {
+
+                filas.push(
+                    "Hora de salida confirmada: " +
+                    String(confirmacion.horaSalida)
+                );
+            }
+
+
+            filas.push(
+                "Paradas confirmadas: " +
+                String(
+                    confirmacion.paradasTotal ||
+                    (plan.paradas || []).length
+                )
+            );
+
+
+            marco.contenido.appendChild(
+                crearListaDialogoConfirmacion(
+                    filas
+                )
+            );
+
+
+            const avisosRecogidos =
+                (plan.paradas || []).filter(
+                    function(parada) {
+
+                        return String(parada.tipo).toUpperCase() ===
+                            "AVISO" &&
+                            String(parada.estado || "").toUpperCase() ===
+                            "RECOGIDO";
+                    }
+                );
+
+
+            if (avisosRecogidos.length > 0) {
+
+                marco.contenido.appendChild(
+                    crearBloqueTextoDialogoConfirmacion(
+                        "La ruta contiene avisos ya recogidos: " +
+                            avisosRecogidos.map(
+                                function(parada) {
+                                    return String(parada.avisoId || parada.id);
+                                }
+                            ).join(", ") +
+                            ". Desconfirmar no cambia su estado ni los " +
+                            "reasigna.",
+                        "margin:0 0 12px 0;line-height:1.45;"
+                    )
+                );
+            }
+
+
+            marco.contenido.appendChild(
+                crearBloqueTextoDialogoConfirmacion(
+                    "Al desconfirmar, la ruta vuelve a ser editable. El " +
+                        "registro de la confirmación no se borra: se " +
+                        "conserva con su fecha, autor y contenido junto " +
+                        "a la fecha y el motivo de la desconfirmación.",
+                    "margin:0;line-height:1.45;opacity:0.85;"
+                )
+            );
+
+
+            marco.acciones.appendChild(
+                crearBotonDialogoConfirmacion(
+                    "Cancelar",
+                    false,
+                    function() {
+
+                        terminar("cerrar");
+                    }
+                )
+            );
+
+
+            marco.acciones.appendChild(
+                crearBotonDialogoConfirmacion(
+                    "Continuar",
+                    true,
+                    function() {
+
+                        terminar("continuar");
+                    }
+                )
+            );
+        }
+    );
+}
+
+
+/*
+ * Diálogo 2 · motivo obligatorio. Resuelve el texto o null.
+ */
+function mostrarDialogoMotivoDesconfirmacion(plan) {
+
+    return new Promise(
+        function(resolve) {
+
+            let terminado = false;
+
+
+            function terminar(valor) {
+
+                if (terminado) {
+                    return;
+                }
+
+
+                terminado = true;
+
+                marco.cerrar();
+
+                resolve(valor);
+            }
+
+
+            const marco =
+                crearMarcoDialogoConfirmacion(
+                    "Motivo de la desconfirmación",
+                    "Vehículo " + String(plan.vehiculoId) +
+                        " · fecha " +
+                        (normalizarFechaConfirmacionPlan(plan.fecha) ||
+                            "sin fecha"),
+                    function() {
+
+                        if (desconfirmacionRutasEnCurso) {
+                            return;
+                        }
+
+
+                        terminar(null);
+                    }
+                );
+
+
+            if (!marco) {
+
+                resolve(null);
+
+                return;
+            }
+
+
+            const etiqueta =
+                document.createElement("label");
+
+            etiqueta.textContent =
+                "Motivo (obligatorio)";
+
+            etiqueta.style.cssText =
+                "display:block;font-weight:600;margin:0 0 6px 0;";
+
+
+            const campo =
+                document.createElement("textarea");
+
+            campo.rows = 3;
+
+            campo.maxLength = 500;
+
+            campo.value = plan.motivoDesconfirmacion || "";
+
+            campo.style.cssText =
+                "width:100%;box-sizing:border-box;padding:10px;" +
+                "border:1px solid #c7ced4;border-radius:8px;" +
+                "font:inherit;resize:vertical;";
+
+
+            const error =
+                crearBloqueTextoDialogoConfirmacion(
+                    "",
+                    "margin:6px 0 0 0;color:#b3261e;font-weight:600;display:none;"
+                );
+
+
+            marco.contenido.appendChild(
+                etiqueta
+            );
+
+            marco.contenido.appendChild(
+                campo
+            );
+
+            marco.contenido.appendChild(
+                error
+            );
+
+            marco.contenido.appendChild(
+                crearBloqueTextoDialogoConfirmacion(
+                    "Se guardará junto a la fecha y el usuario de la " +
+                        "desconfirmación. El mecanismo de " +
+                        "autenticación no cambia: el usuario es informativo.",
+                    "margin:10px 0 0 0;line-height:1.45;opacity:0.85;"
+                )
+            );
+
+
+            marco.acciones.appendChild(
+                crearBotonDialogoConfirmacion(
+                    "Volver",
+                    false,
+                    function() {
+
+                        terminar(null);
+                    }
+                )
+            );
+
+
+            const botonDesconfirmar =
+                crearBotonDialogoConfirmacion(
+                    "Desconfirmar ruta",
+                    true,
+                    function() {
+
+                        const motivo =
+                            textoMotivoDesconfirmacion(
+                                campo && typeof campo.value === "string"
+                                    ? campo.value
+                                    : ""
+                            );
+
+
+                        if (motivo === "") {
+
+                            error.textContent =
+                                TEXTO_MOTIVO_DESCONFIRMACION_FALTANTE;
+
+                            error.style.display =
+                                "block";
+
+
+                            if (campo && typeof campo.focus === "function") {
+                                campo.focus();
+                            }
+
+
+                            return;
+                        }
+
+
+                        terminar(motivo);
+                    }
+                );
+
+
+            marco.acciones.appendChild(
+                botonDesconfirmar
+            );
+
+
+            if (campo && typeof campo.focus === "function") {
+                campo.focus();
+            }
+        }
+    );
+}
+
+
+/*
+ * Diálogo 3 · resultado de la desconfirmación.
+ */
+function mostrarDialogoResultadoDesconfirmacionRuta(resultado, plan) {
+
+    return new Promise(
+        function(resolve) {
+
+            let terminado = false;
+
+
+            function terminar() {
+
+                if (terminado) {
+                    return;
+                }
+
+
+                terminado = true;
+
+                marco.cerrar();
+
+                resolve();
+            }
+
+
+            const marco =
+                crearMarcoDialogoConfirmacion(
+                    resultado && resultado.estado === "DESCONFIRMADA"
+                        ? "Ruta desconfirmada"
+                        : "Desconfirmación no completada",
+                    "Vehículo " +
+                        (plan && plan.vehiculoId !== undefined
+                            ? String(plan.vehiculoId)
+                            : String(resultado.vehiculoId || "")) +
+                        " · fecha " +
+                        (normalizarFechaConfirmacionPlan(
+                            plan ? plan.fecha : resultado.fecha
+                        ) || "sin fecha"),
+                    terminar
+                );
+
+
+            if (!marco) {
+
+                resolve();
+
+                return;
+            }
+
+
+            marco.contenido.appendChild(
+                crearBloqueTextoDialogoConfirmacion(
+                    resultado.mensaje || "",
+                    "margin:0 0 10px 0;line-height:1.45;font-weight:600;"
+                )
+            );
+
+
+            const detalles = [];
+
+
+            if (resultado.codigo) {
+                detalles.push("Resultado: " + resultado.codigo);
+            }
+
+
+            if (
+                resultado.estado === "DESCONFIRMADA" &&
+                resultado.desconfirmadaEn
+            ) {
+
+                detalles.push(
+                    "Desconfirmada el " +
+                        resultado.desconfirmadaEn
+                );
+            }
+
+
+            if (resultado.motivo) {
+                detalles.push("Motivo: " + resultado.motivo);
+            }
+
+
+            if (resultado.estado === "DESCONFIRMADA") {
+
+                detalles.push(
+                    "La ruta se puede volver a editar, guardar y " +
+                        "confirmar cuando esté lista."
+                );
+
+                detalles.push(
+                    "El histórico de la confirmación se conserva."
+                );
+
+            } else {
+
+                detalles.push(
+                    "La ruta conserva el estado que tenía antes de " +
+                        "esta operación."
+                );
+            }
+
+
+            marco.contenido.appendChild(
+                crearListaDialogoConfirmacion(
+                    detalles
+                )
+            );
+
+
+            marco.acciones.appendChild(
+                crearBotonDialogoConfirmacion(
+                    "Cerrar",
+                    true,
+                    terminar
+                )
+            );
+
+
+            const cerrar =
+                marco.acciones.lastChild;
+
+
+            if (cerrar && typeof cerrar.focus === "function") {
+                cerrar.focus();
+            }
+        }
+    );
+}
+
+
+/*
+ * Entrada de la acción «Desconfirmar ruta».
+ */
+async function solicitarDesconfirmacionRuta(vehiculoId) {
+
+    if (desconfirmacionRutasEnCurso) {
+
+        return {
+            ok: false,
+            motivo: "EN_CURSO",
+            mensaje:
+                "Ya hay una desconfirmación en curso."
+        };
+    }
+
+
+    const id =
+        String(vehiculoId);
+
+    const plan =
+        planificacionDia[id];
+
+
+    const motivoNoDesconfirmable =
+        motivoNoDesconfirmablePlan(plan);
+
+
+    if (motivoNoDesconfirmable !== "") {
+
+        await mostrarDialogoAvisoConfirmacionRutas(
+            "No se puede desconfirmar",
+            motivoNoDesconfirmable
+        );
+
+
+        return {
+            ok: false,
+            motivo: "NO_CONFIRMADA"
+        };
+    }
+
+
+    const accion =
+        await mostrarDialogoDesconfirmacionRuta(
+            plan
+        );
+
+
+    if (accion !== "continuar") {
+
+        return {
+            ok: false,
+            motivo: "CANCELADO"
+        };
+    }
+
+
+    const motivo =
+        await mostrarDialogoMotivoDesconfirmacion(
+            plan
+        );
+
+
+    if (textoMotivoDesconfirmacion(motivo) === "") {
+
+        return {
+            ok: false,
+            motivo: "CANCELADO"
+        };
+    }
+
+
+    desconfirmacionRutasEnCurso = true;
+
+
+    let resultado = null;
+
+
+    try {
+
+        resultado =
+            await desconfirmarRutaPlanificacion(
+                id,
+                motivo
+            );
+
+    } finally {
+
+        desconfirmacionRutasEnCurso = false;
+    }
+
+
+    ultimoResultadoDesconfirmacionRuta =
+        resultado;
+
+
+    if (resultado.estado === "DESCONFIRMADA") {
+
+        actualizarBotonConfirmarRutas();
+
+
+        if (typeof renderizarPlanificacion === "function") {
+            renderizarPlanificacion();
+        }
+    }
+
+
+    await mostrarDialogoResultadoDesconfirmacionRuta(
+        resultado,
+        plan
+    );
+
+
+    return {
+        ok: resultado.estado === "DESCONFIRMADA",
+        resultado: resultado
+    };
+}
+
+
+if (typeof window !== "undefined") {
+
+    window.solicitarDesconfirmacionRuta =
+        solicitarDesconfirmacionRuta;
+
+    window.desconfirmarRutaPlanificacion =
+        desconfirmarRutaPlanificacion;
+
+    window.crearBloqueConfirmacionPlan =
+        crearBloqueConfirmacionPlan;
+
+    window.motivoNoDesconfirmablePlan =
+        motivoNoDesconfirmablePlan;
+
+    window.seleccionarConfirmacionVigente =
+        seleccionarConfirmacionVigente;
+
+    window.textoUltimoEventoConfirmacion =
+        textoUltimoEventoConfirmacion;
+}
+
+
 /*
  * FASE 3F.6.7-C4-C · descarte diferenciado.
  */
@@ -17334,6 +29105,21 @@ window.anadirParadaSeleccionada =
 window.crearParadaDesdeMapa =
     crearParadaDesdeMapa;
 
+/*
+ * FASE 6 · exposición controlada de la función común de alta
+ * por coordenadas para el buscador de direcciones.
+ * No sobrescribe ninguna propiedad ya existente en window.
+ */
+
+if (
+    typeof window.crearParadaDesdeCoordenadas !==
+    "function"
+) {
+
+    window.crearParadaDesdeCoordenadas =
+        crearParadaDesdeCoordenadas;
+}
+
 window.eliminarParada =
     eliminarParada;
 
@@ -17348,6 +29134,21 @@ window.bajarParada =
 
 window.reordenarParadas =
     reordenarParadas;
+
+window.optimizarRutaVehiculo =
+    optimizarRutaVehiculo;
+
+window.mostrarAlternativasRuta =
+    mostrarAlternativasRuta;
+
+window.mostrarDialogoAlternativasRuta =
+    mostrarDialogoAlternativasRuta;
+
+window.aplicarAlternativaRuta =
+    aplicarAlternativaRuta;
+
+window.construirAlternativasRutaDesdeOSRM =
+    construirAlternativasRutaDesdeOSRM;
 
 window.actualizarOrdenes =
     actualizarOrdenes;
@@ -17394,3 +29195,196 @@ window.obtenerPuntoAviso =
 window.obtenerRutaAviso =
     obtenerRutaAviso;
 
+
+/* ============================================================
+   PUNTO CRF CENTRALIZADO
+============================================================ */
+
+function obtenerConfiguracionCRF() {
+    if (typeof window !== "undefined" && window.CONFIG && typeof window.CONFIG === "object") {
+        return window.CONFIG;
+    }
+
+    if (typeof globalThis !== "undefined" && globalThis.CONFIG && typeof globalThis.CONFIG === "object") {
+        return globalThis.CONFIG;
+    }
+
+    if (typeof CONFIG !== "undefined" && CONFIG && typeof CONFIG === "object") {
+        return CONFIG;
+    }
+
+    return null;
+}
+
+function normalizarTipoPuntoCRF(tipo) {
+    const texto = String(tipo === undefined || tipo === null ? "" : tipo)
+        .trim()
+        .toLowerCase();
+
+    if (texto === "salida" || texto === "salida_crf" || texto === "salidacrf" || texto === "out") {
+        return "salida";
+    }
+
+    if (texto === "regreso" || texto === "regreso_crf" || texto === "regresocrf" || texto === "return" || texto === "vuelta") {
+        return "regreso";
+    }
+
+    return texto;
+}
+
+function obtenerMapaPuntosCRF(config) {
+    if (!config || typeof config !== "object") {
+        return null;
+    }
+
+    const candidatos = [
+        config.crf && config.crf.puntos,
+        config.crf && config.crf.PUNTOS,
+        config.CRF && config.CRF.puntos,
+        config.CRF && config.CRF.PUNTOS,
+        config.crfPuntos,
+        config.CRF_PUNTOS,
+        config.puntosCRF,
+        config.PUNTOS_CRF,
+        config.puntos && config.puntos.CRF,
+        config.puntos
+    ];
+
+    for (let i = 0; i < candidatos.length; i++) {
+        const mapa = candidatos[i];
+        if (mapa && typeof mapa === "object") {
+            return mapa;
+        }
+    }
+
+    return null;
+}
+
+function obtenerClavePuntoCRF(config, tipoNormalizado) {
+    if (!config || typeof config !== "object") {
+        return null;
+    }
+
+    const crf = (config.crf && typeof config.crf === "object") ? config.crf : null;
+    const CRF = (config.CRF && typeof config.CRF === "object") ? config.CRF : null;
+
+    const candidatosClave = [];
+
+    if (tipoNormalizado === "salida") {
+        candidatosClave.push(
+            crf && crf.salida,
+            crf && crf.SALIDA,
+            crf && crf.salidaCRF,
+            crf && crf.SALIDA_CRF,
+            config.salidaCRF,
+            config.SALIDA_CRF,
+            config.salida_crf,
+            config.salida,
+            config.SALIDA,
+            config.ruta && config.ruta.salida,
+            config.rutas && config.rutas.salida,
+            CRF && CRF.salida,
+            CRF && CRF.SALIDA
+        );
+    } else if (tipoNormalizado === "regreso") {
+        candidatosClave.push(
+            crf && crf.regreso,
+            crf && crf.REGRESO,
+            crf && crf.regresoCRF,
+            crf && crf.REGRESO_CRF,
+            config.regresoCRF,
+            config.REGRESO_CRF,
+            config.regreso_crf,
+            config.regreso,
+            config.REGRESO,
+            config.ruta && config.ruta.regreso,
+            config.rutas && config.rutas.regreso,
+            CRF && CRF.regreso,
+            CRF && CRF.REGRESO
+        );
+    } else {
+        candidatosClave.push(tipo);
+    }
+
+    for (let i = 0; i < candidatosClave.length; i++) {
+        const valor = candidatosClave[i];
+        if (valor !== undefined && valor !== null && String(valor).trim() !== "") {
+            return valor;
+        }
+    }
+
+    return null;
+}
+
+function obtenerPuntoCRF(tipo) {
+
+    const config = obtenerConfiguracionCRF();
+
+    if (!config) {
+        throw new Error("CONFIG no está disponible para resolver el punto CRF.");
+    }
+
+    const tipoNormalizado = normalizarTipoPuntoCRF(tipo);
+
+    const mapaPuntos = obtenerMapaPuntosCRF(config);
+
+    if (!mapaPuntos) {
+        throw new Error("La configuración del punto CRF no existe (falta el mapa de puntos).");
+    }
+
+    let clave = null;
+
+    if (tipoNormalizado === "salida" || tipoNormalizado === "regreso") {
+        clave = obtenerClavePuntoCRF(config, tipoNormalizado);
+    } else {
+        clave = tipo;
+    }
+
+    if (clave === null || clave === undefined || String(clave).trim() === "") {
+        throw new Error("La configuración de salida/regreso del punto CRF no existe.");
+    }
+
+    let punto = null;
+
+    if (typeof clave === "string") {
+        punto = mapaPuntos[clave];
+        if (punto === undefined) {
+            const claveUpper = clave.toUpperCase();
+            if (Object.prototype.hasOwnProperty.call(mapaPuntos, claveUpper)) {
+                punto = mapaPuntos[claveUpper];
+            } else {
+                const encontrada = Object.keys(mapaPuntos).find(function(k) {
+                    return String(k).toUpperCase() === claveUpper;
+                });
+                if (encontrada) {
+                    punto = mapaPuntos[encontrada];
+                }
+            }
+        }
+    } else if (clave && typeof clave === "object") {
+        punto = clave;
+    }
+
+    if (!punto || typeof punto !== "object") {
+        throw new Error("El punto CRF configurado no existe: " + String(clave) + ".");
+    }
+
+    const lat = punto.lat !== undefined ? punto.lat : punto.latitud;
+    const lng = punto.lng !== undefined ? punto.lng : (punto.longitud !== undefined ? punto.longitud : punto.lon);
+
+    if (!coordenadasValidas(lat, lng)) {
+        throw new Error("Las coordenadas del punto CRF no son válidas.");
+    }
+
+    return { lat: Number(lat), lng: Number(lng) };
+}
+
+if (typeof window !== "undefined") {
+    window.obtenerPuntoCRF = obtenerPuntoCRF;
+    window.obtenerConfiguracionCRF = obtenerConfiguracionCRF;
+}
+
+if (typeof globalThis !== "undefined") {
+    globalThis.obtenerPuntoCRF = obtenerPuntoCRF;
+    globalThis.obtenerConfiguracionCRF = obtenerConfiguracionCRF;
+}
